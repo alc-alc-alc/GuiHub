@@ -11,7 +11,6 @@ rust-version.workspace = true
 guihub-core = { path = "../core" }
 crossterm.workspace = true
 ratatui.workspace = true
-tokio.workspace = true
 tracing.workspace = true
 unicode-width.workspace = true
 signal-hook = "=0.3.17"
