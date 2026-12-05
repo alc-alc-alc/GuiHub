@@ -1,0 +1,126 @@
+{
+  "_meta": {
+    "code": "en",
+    "name": "English",
+    "native_name": "English",
+    "version": 1,
+    "translators": [
+      "GuiHub contributors"
+    ],
+    "machine_translated": false
+  },
+  "app": {
+    "title": "GuiHub",
+    "subtitle": "GitHub and local Git, at a glance",
+    "quit": "Quit"
+  },
+  "header": {
+    "user": "Not signed in",
+    "network": "Network",
+    "rate_limit": "API quota",
+    "online": "online",
+    "offline": "offline",
+    "mode": "Mode"
+  },
+  "tabs": {
+    "dashboard": "Dashboard",
+    "repos": "Repositories",
+    "branches": "Branches",
+    "changes": "Changes",
+    "log": "Commit log",
+    "tracking": "Tracking",
+    "settings": "Settings"
+  },
+  "dashboard": {
+    "welcome": "Welcome to GuiHub",
+    "ready": "Your terminal workspace for GitHub and Git.",
+    "activity": "Activity",
+    "commits": "Commits",
+    "repositories": "Repositories",
+    "no_activity": "No activity yet",
+    "placeholder": "Repository activity and contribution graphs will appear here."
+  },
+  "settings": {
+    "title": "Settings",
+    "theme": "Theme",
+    "theme_dark": "Dark",
+    "theme_light": "Light",
+    "theme_contrast": "High contrast",
+    "language": "Language",
+    "mouse": "Mouse support",
+    "mouse_on": "Enabled",
+    "mouse_off": "Disabled",
+    "ascii": "ASCII graph fallback",
+    "refresh": "Refresh interval",
+    "git_path": "Git executable",
+    "default_branch": "Default branch",
+    "saved": "Settings saved",
+    "save_failed": "Could not save settings: {error}",
+    "hint": "Enter: cycle theme · L: cycle language · M: mouse · A: ASCII · S: save"
+  },
+  "git": {
+    "checking": "Checking system Git…",
+    "missing": "Git was not found",
+    "too_old": "Git {version} is too old; GuiHub requires Git {minimum} or newer.",
+    "install_hint": "Install Git with your distribution package manager: apt, dnf, pacman, zypper, or apk.",
+    "requirement": "Git 2.30 or newer is required.",
+    "press_exit": "Press any key to exit.",
+    "error_title": "GuiHub · Git requirement",
+    "ready": "Git {version} is ready",
+    "diagnostics": "Environment diagnostics",
+    "not_checked": "not checked"
+  },
+  "status": {
+    "healthy": "Ready",
+    "warning": "Warning",
+    "error": "Error",
+    "loading": "Loading…",
+    "terminal_small": "Terminal too small",
+    "terminal_small_detail": "Please resize the terminal to at least 80 columns by 24 rows.",
+    "no_repositories": "No repository selected",
+    "no_user": "Signed out",
+    "config_error": "Configuration error: {error}"
+  },
+  "help": {
+    "title": "Keyboard help",
+    "modes": "1–7: switch mode",
+    "navigate": "↑/↓: navigate",
+    "confirm": "Enter: select or apply",
+    "back": "q: back or quit",
+    "help": "?: show or close help",
+    "settings": "Settings: Enter/L/M/A/S",
+    "close": "Esc: close this panel"
+  },
+  "hints": {
+    "dashboard": "1 Dashboard",
+    "repos": "2 Repositories",
+    "branches": "3 Branches",
+    "changes": "4 Changes",
+    "log": "5 Commit log",
+    "tracking": "6 Tracking",
+    "settings": "7 Settings",
+    "help": "? Help",
+    "quit": "q Quit"
+  },
+  "check": {
+    "git": "Git",
+    "git_missing": "missing",
+    "keyring": "Secret Service",
+    "keyring_available": "session bus detected; backend availability is not yet verified",
+    "keyring_unavailable": "no session bus detected",
+    "terminal": "Terminal",
+    "color": "Color",
+    "config": "Config",
+    "data": "Data",
+    "language": "Language",
+    "unicode": "Unicode",
+    "yes": "yes",
+    "no": "no",
+    "cache": "Cache",
+    "log": "Log"
+  },
+  "details": {
+    "title": "Details",
+    "api": "API quota: — / —"
+  }
+}

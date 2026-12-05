@@ -1,0 +1,15 @@
+[package]
+name = "guihub-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+guihub-core = { path = "../core" }
+crossterm.workspace = true
+ratatui.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+unicode-width.workspace = true
+signal-hook = "=0.3.17"
