@@ -2,7 +2,7 @@
 
 **GuiHub** is an open-source, keyboard-first terminal workspace for GitHub projects and local Git repositories. Its interface is designed around the fast, colorful, multi-panel feel of `btop`.
 
-> **Milestone status:** M1 is the current deliverable: workspace, responsive Ratatui shell, themes/settings, embedded English and Russian strings, environment check, and the centralized system-Git runner. Authentication, repository workflows, tracking selection, branch operations and live GitHub graphs are staged for later milestones and are not claimed as implemented yet.
+> **Milestone status:** M1 is the current deliverable: workspace, a first-run sign-in landing screen, responsive Ratatui shell, arrow-driven settings, embedded English and Russian strings, environment check, and the centralized system-Git runner. The sign-in choices are currently placeholders—OAuth/PAT authentication, repository workflows, tracking selection, branch operations and live GitHub graphs are staged for later milestones and are not claimed as implemented yet.
 
 ## Interface sketch
 
@@ -59,12 +59,14 @@ GuiHub reads XDG paths through `directories`: configuration at `~/.config/guihub
 | `?` | Open/close help |
 | `q` / `Esc` | Back or quit |
 | `Ctrl+C` | Quit and restore the terminal |
-| Settings: `Enter` | Cycle dark, light, high-contrast themes |
-| Settings: `L` | Cycle installed languages (English and Russian in M1) |
-| Settings: `M` | Toggle mouse capture |
-| Settings: `A` | Toggle ASCII graph fallback |
-| Settings: `S` | Save settings |
+| Settings: `↑` / `↓` | Move through the settings list |
+| Settings: `←` / `→` | Change the selected setting |
+| Settings: `Enter` | Edit a text setting or save when Save is selected |
+| Settings: `Esc` | Return to the dashboard |
+| Login landing: `↑` / `↓`, `Enter` | Choose an option; GitHub sign-in is not wired up in M1 |
 | `Ctrl+P` | Command palette (planned) |
+
+The `›` marker only identifies the currently selected item; it is not itself a key or navigation control.
 
 ## Safety and security
 

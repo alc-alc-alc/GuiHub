@@ -72,6 +72,11 @@ struct AppState {
     i18n: I18n,
     languages: Vec<LanguageInfo>,
     mode: Mode,
+    login_screen: bool,
+    login_selection: usize,
+    settings_selection: usize,
+    settings_editing: bool,
+    edit_buffer: String,
     help: bool,
     running: bool,
     git_version: String,
@@ -99,6 +104,10 @@ impl AppState {
         if key.kind == crossterm::event::KeyEventKind::Release {
             return;
         }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.running = false;
+            return;
+        }
         if self.help {
             if matches!(
                 key.code,
@@ -108,8 +117,12 @@ impl AppState {
             }
             return;
         }
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.running = false;
+        if self.login_screen {
+            self.update_login(key.code);
+            return;
+        }
+        if self.mode == Mode::Settings {
+            self.update_settings(key.code);
             return;
         }
         match key.code {
@@ -124,54 +137,136 @@ impl AppState {
                 self.mode =
                     Mode::from_number(((self.mode as u8 + 1) % 7) + 1).unwrap_or(Mode::Dashboard)
             }
-            KeyCode::Char('l') | KeyCode::Char('L') if self.mode == Mode::Settings => {
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.status_message = Some(self.tr("status.loading"))
+            }
+            _ => {}
+        }
+    }
+
+    fn update_login(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Up => self.login_selection = self.login_selection.saturating_sub(1),
+            KeyCode::Down => self.login_selection = (self.login_selection + 1).min(2),
+            KeyCode::Enter if self.login_selection == 2 => self.login_screen = false,
+            KeyCode::Enter => self.status_message = Some(self.tr("login.unavailable")),
+            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('q') | KeyCode::Esc => self.running = false,
+            _ => {}
+        }
+    }
+
+    fn update_settings(&mut self, code: KeyCode) {
+        if self.settings_editing {
+            match code {
+                KeyCode::Esc => {
+                    self.settings_editing = false;
+                    self.edit_buffer.clear();
+                }
+                KeyCode::Enter => {
+                    if self.settings_selection == 5 {
+                        self.config.git_executable.clone_from(&self.edit_buffer);
+                    } else if self.settings_selection == 6 {
+                        self.config.default_branch.clone_from(&self.edit_buffer);
+                    }
+                    self.settings_editing = false;
+                    self.edit_buffer.clear();
+                    self.status_message = Some(self.tr("settings.unsaved"));
+                }
+                KeyCode::Backspace => {
+                    self.edit_buffer.pop();
+                }
+                KeyCode::Char(ch) if !ch.is_control() => self.edit_buffer.push(ch),
+                _ => {}
+            }
+            return;
+        }
+        match code {
+            KeyCode::Up => self.settings_selection = self.settings_selection.saturating_sub(1),
+            KeyCode::Down => self.settings_selection = (self.settings_selection + 1).min(7),
+            KeyCode::Left => self.change_setting(-1),
+            KeyCode::Right => self.change_setting(1),
+            KeyCode::Enter => {
+                if self.settings_selection == 5 || self.settings_selection == 6 {
+                    self.edit_buffer = if self.settings_selection == 5 {
+                        self.config.git_executable.clone()
+                    } else {
+                        self.config.default_branch.clone()
+                    };
+                    self.settings_editing = true;
+                } else if self.settings_selection == 7 {
+                    self.save_settings();
+                } else {
+                    self.change_setting(1);
+                }
+            }
+            KeyCode::Esc => self.mode = Mode::Dashboard,
+            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('q') => self.running = false,
+            _ => {}
+        }
+    }
+
+    fn change_setting(&mut self, direction: isize) {
+        match self.settings_selection {
+            0 => {
+                self.config.theme = match (self.config.theme, direction >= 0) {
+                    (ThemeKind::Dark, true) | (ThemeKind::HighContrast, false) => ThemeKind::Light,
+                    (ThemeKind::Light, true) => ThemeKind::HighContrast,
+                    (ThemeKind::Light, false) => ThemeKind::Dark,
+                    (ThemeKind::HighContrast, true) => ThemeKind::Dark,
+                    (ThemeKind::Dark, false) => ThemeKind::HighContrast,
+                };
+            }
+            1 if !self.languages.is_empty() => {
                 let current = self
                     .config
                     .language
-                    .clone()
-                    .unwrap_or_else(|| self.i18n.language().to_owned());
+                    .as_deref()
+                    .unwrap_or(self.i18n.language());
                 let idx = self
                     .languages
                     .iter()
                     .position(|lang| lang.code == current)
                     .unwrap_or(0);
-                if !self.languages.is_empty() {
-                    self.config.language = Some(
-                        self.languages[(idx + 1) % self.languages.len()]
-                            .code
-                            .clone(),
-                    );
-                    self.refresh_i18n();
-                }
+                let len = self.languages.len();
+                let next = if direction >= 0 {
+                    (idx + 1) % len
+                } else {
+                    (idx + len - 1) % len
+                };
+                self.config.language = Some(self.languages[next].code.clone());
+                self.refresh_i18n();
             }
-            KeyCode::Char('m') | KeyCode::Char('M') if self.mode == Mode::Settings => {
-                self.config.mouse = !self.config.mouse
+            2 => self.config.mouse = !self.config.mouse,
+            3 => self.config.ascii = !self.config.ascii,
+            4 => {
+                const INTERVALS: [u64; 5] = [1, 2, 5, 10, 30];
+                let idx = INTERVALS
+                    .iter()
+                    .position(|value| *value == self.config.refresh_interval_secs)
+                    .unwrap_or(2);
+                let next = if direction >= 0 {
+                    (idx + 1) % INTERVALS.len()
+                } else {
+                    (idx + INTERVALS.len() - 1) % INTERVALS.len()
+                };
+                self.config.refresh_interval_secs = INTERVALS[next];
             }
-            KeyCode::Char('a') | KeyCode::Char('A') if self.mode == Mode::Settings => {
-                self.config.ascii = !self.config.ascii
+            _ => return,
+        }
+        self.status_message = Some(self.tr("settings.unsaved"));
+    }
+
+    fn save_settings(&mut self) {
+        match self.config.save(&self.paths) {
+            Ok(()) => self.status_message = Some(self.tr("settings.saved")),
+            Err(error) => {
+                self.status_message = Some(
+                    self.i18n
+                        .translate_with("settings.save_failed", &[("error", &error.to_string())]),
+                );
             }
-            KeyCode::Char('s') | KeyCode::Char('S') if self.mode == Mode::Settings => {
-                match self.config.save(&self.paths) {
-                    Ok(()) => self.status_message = Some(self.tr("settings.saved")),
-                    Err(error) => {
-                        self.status_message = Some(self.i18n.translate_with(
-                            "settings.save_failed",
-                            &[("error", &error.to_string())],
-                        ))
-                    }
-                }
-            }
-            KeyCode::Enter if self.mode == Mode::Settings => {
-                self.config.theme = match self.config.theme {
-                    ThemeKind::Dark => ThemeKind::Light,
-                    ThemeKind::Light => ThemeKind::HighContrast,
-                    ThemeKind::HighContrast => ThemeKind::Dark,
-                }
-            }
-            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.status_message = Some(self.tr("status.loading"))
-            }
-            _ => {}
         }
     }
 }
@@ -236,6 +331,11 @@ pub fn run(
         i18n,
         languages: Vec::new(),
         mode: Mode::Dashboard,
+        login_screen: true,
+        login_selection: 0,
+        settings_selection: 0,
+        settings_editing: false,
+        edit_buffer: String::new(),
         help: false,
         running: true,
         git_version,
@@ -318,6 +418,13 @@ fn view(frame: &mut Frame<'_>, app: &AppState) {
         );
         return;
     }
+    if app.login_screen {
+        draw_login(frame, app);
+        if app.help {
+            draw_help(frame, area, app, app.theme());
+        }
+        return;
+    }
     let theme = app.theme();
     let base = Style::default()
         .fg(rgb(theme.foreground))
@@ -346,6 +453,70 @@ fn view(frame: &mut Frame<'_>, app: &AppState) {
     if app.help {
         draw_help(frame, area, app, theme);
     }
+}
+
+fn draw_login(frame: &mut Frame<'_>, app: &AppState) {
+    let area = frame.area();
+    let theme = app.theme();
+    let base = Style::default()
+        .fg(rgb(theme.foreground))
+        .bg(rgb(theme.background));
+    let popup = centered_rect(82, 72, area);
+    let labels = ["login.github", "login.pat", "login.continue"];
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            app.tr("login.welcome"),
+            base.fg(rgb(theme.accent)).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(app.tr("login.subtitle")),
+        Line::from(""),
+    ];
+    for (index, key) in labels.iter().enumerate() {
+        let selected = index == app.login_selection;
+        let label_style = if selected {
+            base.fg(rgb(theme.background))
+                .bg(rgb(theme.accent))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            base
+        };
+        let mut spans = vec![Span::styled(
+            format!(" {} {} ", if selected { "›" } else { " " }, app.tr(key)),
+            label_style,
+        )];
+        if index < 2 {
+            spans.push(Span::styled(
+                format!(" ({})", app.tr("login.coming_soon")),
+                base.fg(rgb(theme.warning)),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        app.tr("login.hint"),
+        base.fg(rgb(theme.warning)),
+    )));
+    if let Some(message) = &app.status_message {
+        lines.push(Line::from(Span::styled(
+            message.clone(),
+            base.fg(rgb(theme.warning)),
+        )));
+    }
+    frame.render_widget(ratatui::widgets::Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(app.tr("login.title"))
+                    .border_style(base.fg(rgb(theme.accent))),
+            )
+            .style(base)
+            .wrap(Wrap { trim: true }),
+        popup,
+    );
 }
 
 fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &AppState, base: Style, theme: Theme) {
@@ -492,8 +663,8 @@ fn settings_lines(app: &AppState, base: Style, theme: Theme) -> Vec<Line<'static
     let language = app
         .languages
         .iter()
-        .find(|l| Some(l.code.as_str()) == app.config.language.as_deref())
-        .map(|l| format!("{} ({})", l.native_name, l.code))
+        .find(|language| Some(language.code.as_str()) == app.config.language.as_deref())
+        .map(|language| format!("{} ({})", language.native_name, language.code))
         .unwrap_or_else(|| app.i18n.language().to_owned());
     let theme_name = app.tr(match app.config.theme {
         ThemeKind::Dark => "settings.theme_dark",
@@ -510,7 +681,7 @@ fn settings_lines(app: &AppState, base: Style, theme: Theme) -> Vec<Line<'static
     } else {
         "check.no"
     });
-    let entries = vec![
+    let mut entries = vec![
         (app.tr("settings.theme"), theme_name),
         (app.tr("settings.language"), language),
         (app.tr("settings.mouse"), mouse),
@@ -527,20 +698,38 @@ fn settings_lines(app: &AppState, base: Style, theme: Theme) -> Vec<Line<'static
             app.tr("settings.default_branch"),
             app.config.default_branch.clone(),
         ),
+        (app.tr("settings.save"), String::new()),
     ];
+    if app.settings_editing && app.settings_selection < 7 {
+        entries[app.settings_selection].1 = format!("{}▏", app.edit_buffer);
+    }
     let mut lines = vec![Line::from("")];
-    for (label, value) in entries {
-        lines.push(Line::from(vec![
-            Span::raw(format!("  {label}: ")),
-            Span::styled(
-                value,
-                base.fg(rgb(theme.accent)).add_modifier(Modifier::BOLD),
-            ),
-        ]));
+    for (index, (label, value)) in entries.into_iter().enumerate() {
+        let selected = index == app.settings_selection;
+        let style = if selected {
+            base.fg(rgb(theme.background))
+                .bg(rgb(theme.accent))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            base.fg(rgb(theme.accent))
+        };
+        let content = if value.is_empty() {
+            format!(" {} {}", if selected { "›" } else { " " }, label)
+        } else {
+            format!(" {} {}: {}", if selected { "›" } else { " " }, label, value)
+        };
+        lines.push(Line::from(Span::styled(content, style)));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        format!("  {}", app.tr("settings.hint")),
+        format!(
+            "  {}",
+            app.tr(if app.settings_editing {
+                "settings.editing_hint"
+            } else {
+                "settings.hint"
+            })
+        ),
         base.fg(rgb(theme.warning)),
     )));
     if let Some(message) = &app.status_message {
@@ -657,6 +846,7 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect, app: &AppState, theme: Theme) {
         "help.back",
         "help.help",
         "help.settings",
+        "help.marker",
         "help.close",
     ]
     .iter()
@@ -715,8 +905,55 @@ fn truncate_display(text: &str, max_width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::truncate_display;
+    use super::{truncate_display, AppState, Mode};
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use guihub_core::{config::Config, i18n::I18n, paths::AppPaths};
     use unicode_width::UnicodeWidthStr;
+
+    fn test_state() -> AppState {
+        let i18n = I18n::load("en", None);
+        AppState {
+            config: Config::default(),
+            paths: AppPaths::discover(),
+            languages: I18n::available(None),
+            i18n,
+            mode: Mode::Settings,
+            login_screen: true,
+            login_selection: 0,
+            settings_selection: 0,
+            settings_editing: false,
+            edit_buffer: String::new(),
+            help: false,
+            running: true,
+            git_version: "2.39.5".into(),
+            status_message: None,
+        }
+    }
+
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn login_is_first_and_local_continue_is_arrow_navigable() {
+        let mut state = test_state();
+        assert!(state.login_screen);
+        state.update(key(KeyCode::Down));
+        state.update(key(KeyCode::Down));
+        state.update(key(KeyCode::Enter));
+        assert!(!state.login_screen);
+    }
+
+    #[test]
+    fn settings_use_arrows_to_select_and_change_values() {
+        let mut state = test_state();
+        state.login_screen = false;
+        state.update(key(KeyCode::Down));
+        assert_eq!(state.settings_selection, 1);
+        state.update(key(KeyCode::Right));
+        assert_eq!(state.config.language.as_deref(), Some("ru"));
+        assert_eq!(state.i18n.language(), "ru");
+    }
 
     #[test]
     fn truncation_respects_wide_characters() {

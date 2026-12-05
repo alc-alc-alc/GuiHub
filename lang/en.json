@@ -56,7 +56,10 @@
     "default_branch": "Default branch",
     "saved": "Settings saved",
     "save_failed": "Could not save settings: {error}",
-    "hint": "Enter: cycle theme · L: cycle language · M: mouse · A: ASCII · S: save"
+    "hint": "↑/↓ move · ←/→ change · Enter edit/save · Esc back",
+    "unsaved": "Unsaved changes",
+    "save": "Save settings",
+    "editing_hint": "Type value · Enter apply · Esc cancel"
   },
   "git": {
     "checking": "Checking system Git…",
@@ -89,7 +92,8 @@
     "back": "q: back or quit",
     "help": "?: show or close help",
     "settings": "Settings: Enter/L/M/A/S",
-    "close": "Esc: close this panel"
+    "close": "Esc: close this panel",
+    "marker": "› marks the currently selected item"
   },
   "hints": {
     "dashboard": "1 Dashboard",
@@ -122,5 +126,16 @@
   "details": {
     "title": "Details",
     "api": "API quota: — / —"
+  },
+  "login": {
+    "title": "Connect to GuiHub",
+    "welcome": "Manage GitHub and local Git from one terminal.",
+    "subtitle": "GitHub authentication is not available in this milestone. You can continue in local-only mode.",
+    "github": "Sign in with GitHub",
+    "pat": "Use a personal access token",
+    "continue": "Continue without signing in",
+    "coming_soon": "Coming soon",
+    "unavailable": "Authentication is not available yet; continue in local-only mode for now.",
+    "hint": "↑/↓ select · Enter choose · q quit"
   }
 }
