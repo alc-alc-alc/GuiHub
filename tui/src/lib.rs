@@ -257,12 +257,12 @@ pub fn run(
                 app.update(evt);
                 if app.config.mouse != mouse_enabled {
                     let mut stdout = io::stdout();
-                    let command = if app.config.mouse {
-                        event::EnableMouseCapture
+                    let capture_result = if app.config.mouse {
+                        crossterm::execute!(stdout, event::EnableMouseCapture)
                     } else {
-                        event::DisableMouseCapture
+                        crossterm::execute!(stdout, event::DisableMouseCapture)
                     };
-                    if crossterm::execute!(stdout, command).is_ok() {
+                    if capture_result.is_ok() {
                         mouse_enabled = app.config.mouse;
                     }
                 }
