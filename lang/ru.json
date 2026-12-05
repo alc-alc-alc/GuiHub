@@ -1,0 +1,126 @@
+{
+  "_meta": {
+    "code": "ru",
+    "name": "Russian",
+    "native_name": "Русский",
+    "version": 1,
+    "translators": [
+      "GuiHub contributors"
+    ],
+    "machine_translated": true
+  },
+  "app": {
+    "title": "GuiHub",
+    "subtitle": "GitHub и локальный Git — одним взглядом",
+    "quit": "Выход"
+  },
+  "header": {
+    "user": "Не выполнен вход",
+    "network": "Сеть",
+    "rate_limit": "Лимит API",
+    "online": "в сети",
+    "offline": "не в сети",
+    "mode": "Режим"
+  },
+  "tabs": {
+    "dashboard": "Обзор",
+    "repos": "Репозитории",
+    "branches": "Ветки",
+    "changes": "Изменения",
+    "log": "История коммитов",
+    "tracking": "Отслеживание",
+    "settings": "Настройки"
+  },
+  "dashboard": {
+    "welcome": "Добро пожаловать в GuiHub",
+    "ready": "Рабочее пространство GitHub и Git в терминале.",
+    "activity": "Активность",
+    "commits": "Коммиты",
+    "repositories": "Репозитории",
+    "no_activity": "Пока нет активности",
+    "placeholder": "Здесь появятся графики активности репозитория и вкладов."
+  },
+  "settings": {
+    "title": "Настройки",
+    "theme": "Тема",
+    "theme_dark": "Тёмная",
+    "theme_light": "Светлая",
+    "theme_contrast": "Высокая контрастность",
+    "language": "Язык",
+    "mouse": "Поддержка мыши",
+    "mouse_on": "Включена",
+    "mouse_off": "Выключена",
+    "ascii": "ASCII-графики",
+    "refresh": "Интервал обновления",
+    "git_path": "Исполняемый файл Git",
+    "default_branch": "Основная ветка",
+    "saved": "Настройки сохранены",
+    "save_failed": "Не удалось сохранить настройки: {error}",
+    "hint": "Enter: тема · L: язык · M: мышь · A: ASCII · S: сохранить"
+  },
+  "git": {
+    "checking": "Проверка системного Git…",
+    "missing": "Git не найден",
+    "too_old": "Git {version} устарел; GuiHub требует Git версии {minimum} или новее.",
+    "install_hint": "Установите Git через менеджер пакетов дистрибутива: apt, dnf, pacman, zypper или apk.",
+    "requirement": "Требуется Git версии 2.30 или новее.",
+    "press_exit": "Нажмите любую клавишу для выхода.",
+    "error_title": "GuiHub · требуется Git",
+    "ready": "Git {version} готов к работе",
+    "diagnostics": "Диагностика окружения",
+    "not_checked": "не проверено"
+  },
+  "status": {
+    "healthy": "Готово",
+    "warning": "Предупреждение",
+    "error": "Ошибка",
+    "loading": "Загрузка…",
+    "terminal_small": "Слишком маленький терминал",
+    "terminal_small_detail": "Увеличьте размер терминала как минимум до 80 столбцов и 24 строк.",
+    "no_repositories": "Репозиторий не выбран",
+    "no_user": "Вход не выполнен",
+    "config_error": "Ошибка конфигурации: {error}"
+  },
+  "help": {
+    "title": "Справка по клавишам",
+    "modes": "1–7: сменить режим",
+    "navigate": "↑/↓: перемещение",
+    "confirm": "Enter: выбрать или применить",
+    "back": "q: назад или выход",
+    "help": "?: открыть или закрыть справку",
+    "settings": "Настройки: Enter/L/M/A/S",
+    "close": "Esc: закрыть панель"
+  },
+  "hints": {
+    "dashboard": "1 Обзор",
+    "repos": "2 Репозитории",
+    "branches": "3 Ветки",
+    "changes": "4 Изменения",
+    "log": "5 История",
+    "tracking": "6 Отслеживание",
+    "settings": "7 Настройки",
+    "help": "? Справка",
+    "quit": "q Выход"
+  },
+  "check": {
+    "git": "Git",
+    "git_missing": "не найден",
+    "keyring": "Secret Service",
+    "keyring_available": "обнаружена шина сеанса; доступность службы ещё не проверена",
+    "keyring_unavailable": "шина сеанса не обнаружена",
+    "terminal": "Терминал",
+    "color": "Цвет",
+    "config": "Настройки",
+    "data": "Данные",
+    "language": "Язык",
+    "unicode": "Юникод",
+    "yes": "да",
+    "no": "нет",
+    "cache": "Кэш",
+    "log": "Журнал"
+  },
+  "details": {
+    "title": "Сведения",
+    "api": "Лимит API: — / —"
+  }
+}
