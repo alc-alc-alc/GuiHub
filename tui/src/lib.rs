@@ -225,7 +225,7 @@ pub fn run(
     paths: AppPaths,
     i18n: I18n,
     git_version: String,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), io::Error> {
     let stop_requested = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop_requested))?;
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop_requested))?;
