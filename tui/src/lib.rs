@@ -569,9 +569,13 @@ impl AppState {
 fn auth_error_key(error: &AuthError) -> &'static str {
     match error {
         AuthError::ClientIdMissing => "login.client_id_missing",
+        AuthError::InvalidClientId => "login.client_id_invalid",
+        AuthError::DeviceFlowDisabled => "login.device_flow_disabled",
         AuthError::InvalidCredential => "login.invalid_token",
         AuthError::Denied => "login.denied",
         AuthError::Expired => "login.expired",
+        AuthError::Network => "login.network_error",
+        AuthError::Response => "login.github_response",
         _ => "login.auth_failed",
     }
 }
