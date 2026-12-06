@@ -35,6 +35,12 @@ pub enum AuthError {
     SlowDown,
     #[error("GitHub request failed")]
     Network,
+    #[error("could not reach github.com to request a device code")]
+    DeviceCodeNetwork,
+    #[error("could not reach github.com to exchange the device code")]
+    DeviceTokenNetwork,
+    #[error("could not reach api.github.com to validate the account")]
+    UserApiNetwork,
     #[error("GitHub returned an unexpected response")]
     Response,
     #[error("could not access token storage: {0}")]
@@ -122,7 +128,7 @@ impl AuthService {
             .form(&[("client_id", client_id), ("scope", "repo read:org")])
             .send()
             .await
-            .map_err(|_| AuthError::Network)?;
+            .map_err(|_| AuthError::DeviceCodeNetwork)?;
         if !response.status().is_success() {
             let error = response
                 .json::<OAuthErrorResponse>()
@@ -157,7 +163,7 @@ impl AuthService {
             ])
             .send()
             .await
-            .map_err(|_| AuthError::Network)?;
+            .map_err(|_| AuthError::DeviceTokenNetwork)?;
         let status = response.status();
         if !status.is_success() && status != StatusCode::BAD_REQUEST {
             let error = response
@@ -188,7 +194,7 @@ impl AuthService {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|_| AuthError::Network)?;
+            .map_err(|_| AuthError::UserApiNetwork)?;
         if response.status() == StatusCode::UNAUTHORIZED {
             return Err(AuthError::InvalidCredential);
         }

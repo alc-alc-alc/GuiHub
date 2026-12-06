@@ -71,7 +71,15 @@ GuiHub uses GitHub's OAuth Device Flow. It never asks for your GitHub password o
 5. Copy the app's **Client ID** (not a Client Secret) into GuiHub.
 6. GuiHub opens GitHub's device authorization page. Sign in on GitHub, complete any 2FA there, and enter the one-time code shown in the TUI.
 
-If the browser confirms the device but GuiHub reports an error, verify that the saved value is the OAuth App's **Client ID** and that **Device Flow** is enabled under **Optional features**. Also make sure your network or proxy allows both `github.com` and `api.github.com`; GuiHub calls the latter to validate the authorized account. The Client Secret is not used.
+If the browser confirms the device but GuiHub reports an error, verify that the saved value is the OAuth App's **Client ID** and that **Device Flow** is enabled under **Optional features**. GuiHub must reach both `github.com` (to exchange the device code) and `api.github.com` (to validate the account). If your browser uses a proxy that is not configured system-wide, export the proxy before launching GuiHub:
+
+```sh
+export HTTPS_PROXY=http://proxy-host:proxy-port
+export HTTP_PROXY="$HTTPS_PROXY"
+cargo run -p guihub --
+```
+
+Use your actual proxy address; do not put proxy credentials in screenshots or logs. The OAuth Client Secret is not used.
 
 The Device Flow asks for `repo` and `read:org`. GuiHub also accepts a personal access token in the masked login field; it is validated with the GitHub `/user` endpoint before it is saved. The `delete_repo` scope is not requested during sign-in.
 

@@ -575,6 +575,9 @@ fn auth_error_key(error: &AuthError) -> &'static str {
         AuthError::Denied => "login.denied",
         AuthError::Expired => "login.expired",
         AuthError::Network => "login.network_error",
+        AuthError::DeviceCodeNetwork => "login.device_code_network",
+        AuthError::DeviceTokenNetwork => "login.device_token_network",
+        AuthError::UserApiNetwork => "login.user_api_network",
         AuthError::Response => "login.github_response",
         _ => "login.auth_failed",
     }
