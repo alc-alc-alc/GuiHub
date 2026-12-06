@@ -18,8 +18,11 @@
     "user": "Не выполнен вход",
     "network": "Сеть",
     "rate_limit": "Лимит API",
+    "not_loaded": "не запрашивался",
+    "quota_value": "осталось {remaining} из {limit}",
     "online": "в сети",
     "offline": "не в сети",
+    "checking_network": "проверка…",
     "mode": "Режим"
   },
   "tabs": {
@@ -37,8 +40,39 @@
     "activity": "Активность",
     "commits": "Коммиты",
     "repositories": "Репозитории",
-    "no_activity": "Пока нет активности",
-    "placeholder": "Здесь появятся графики активности репозитория и вкладов."
+    "no_activity": "Нет коммитов за последние 14 дней",
+    "placeholder": "Здесь появятся графики активности репозитория и вкладов.",
+    "no_repository": "В текущей папке нет Git-репозитория. Запустите GuiHub из папки репозитория.",
+    "loading_repository": "Проверка локального репозитория…",
+    "repository": "Репозиторий",
+    "branch": "Ветка",
+    "working_tree": "Рабочая копия",
+    "staged": "В индексе",
+    "modified": "Изменено",
+    "untracked": "Неотслеживаемые",
+    "conflicts": "Конфликты",
+    "upstream": "Удалённая ветка",
+    "ahead": "впереди",
+    "behind": "позади",
+    "local_activity": "Локальные коммиты · последние 14 дней",
+    "recent_commits": "Последние коммиты",
+    "no_commits": "Коммитов пока нет",
+    "clean": "Рабочая копия чистая",
+    "current_repo": "Текущий репозиторий",
+    "repo_path": "Путь",
+    "local_branches": "Локальные ветки",
+    "no_branches": "Локальных веток нет",
+    "change_status": "Статус XY · путь",
+    "refresh_hint": "r: обновить"
+  },
+  "local_status": {
+    "staged_count": "В индексе: {count}",
+    "modified_count": "Изменено: {count}",
+    "untracked_count": "Неотслеживаемые: {count}",
+    "conflict_count": "Конфликты: {count}"
+  },
+  "tracking": {
+    "not_configured": "Отслеживание репозиториев GitHub пока не подключено; локальный статус и активность доступны в других разделах."
   },
   "settings": {
     "title": "Настройки",
