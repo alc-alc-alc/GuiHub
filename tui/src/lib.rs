@@ -267,6 +267,18 @@ impl AppState {
             if cancelled.load(Ordering::Relaxed) {
                 return;
             }
+            let verification_uri = flow.verification_uri.clone();
+            if verification_uri == "https://github.com/login/device" {
+                let _ = tokio::task::spawn_blocking(move || {
+                    use std::process::{Command, Stdio};
+                    let _ = Command::new("xdg-open")
+                        .arg(verification_uri)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                });
+            }
             let _ = sender.send(AuthEvent::DevicePrompt {
                 user_code: flow.user_code.clone(),
                 verification_uri: flow.verification_uri.clone(),
