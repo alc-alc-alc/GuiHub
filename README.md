@@ -62,14 +62,15 @@ The `›` marker only identifies the currently selected item; it is not itself a
 
 ## GitHub OAuth setup
 
-GuiHub uses GitHub's OAuth Device Flow and does not require a client secret. Register a public OAuth App in GitHub Developer settings, enable **Device flow**, then set its client ID before launching GuiHub:
+GuiHub uses GitHub's OAuth Device Flow. It never asks for your GitHub password or 2FA code, and it does not need a client secret. On the first Device Flow attempt, GuiHub opens [GitHub's New OAuth App page](https://github.com/settings/applications/new) and prompts for the public Client ID. The ID is saved in GuiHub's `config.toml`; you only need to do this once. To use a different app, set `GUIHUB_CLIENT_ID` in the environment to override the saved ID.
 
-```sh
-export GUIHUB_CLIENT_ID=your_public_client_id
-cargo run -p guihub --
-```
+1. On the page that opens, create an OAuth App named **GuiHub**.
+2. Set the homepage URL to `https://github.com/alc-alc-alc/GuiHub`.
+3. Set the callback URL to `http://localhost` (Device Flow does not use the callback).
+4. Enable **Device Flow**, create the app, and copy its **Client ID** (not a Client Secret) into GuiHub.
+5. GuiHub opens GitHub's device authorization page. Sign in on GitHub, complete any 2FA there, and enter the one-time code shown in the TUI.
 
-The Device Flow asks for `repo` and `read:org`. GuiHub opens GitHub's device authorization page with `xdg-open`; the one-time code remains visible in the TUI, along with the URL as a fallback. GuiHub also accepts a personal access token in the masked login field. The token is validated with the GitHub `/user` endpoint before it is saved. The `delete_repo` scope is not requested during sign-in.
+The Device Flow asks for `repo` and `read:org`. GuiHub also accepts a personal access token in the masked login field; it is validated with the GitHub `/user` endpoint before it is saved. The `delete_repo` scope is not requested during sign-in.
 
 ## Languages and contributions
 
