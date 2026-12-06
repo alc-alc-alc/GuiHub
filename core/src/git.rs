@@ -316,7 +316,8 @@ impl GitRunner {
             if let Ok(timestamp) = timestamp.parse::<i64>() {
                 let days_ago = now.saturating_sub(timestamp).max(0) / 86_400;
                 if days_ago < activity.len() as i64 {
-                    activity[(activity.len() - 1 - days_ago as usize)] += 1;
+                    let index = activity.len() - 1 - days_ago as usize;
+                    activity[index] += 1;
                 }
             }
         }
