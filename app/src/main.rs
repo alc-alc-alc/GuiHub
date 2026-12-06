@@ -8,6 +8,7 @@ use crossterm::{
     terminal::{disable_raw_mode, LeaveAlternateScreen},
 };
 use guihub_core::{
+    auth::AuthService,
     config::Config,
     git::{supports_required_git, GitRunner},
     i18n::I18n,
@@ -87,10 +88,23 @@ async fn main() -> Result<()> {
         std::process::exit(2);
     };
 
+    let auth_service =
+        AuthService::new(paths.data_dir.clone()).context("initializing GitHub authentication")?;
+    let initial_user = if let Some(login) = config.current_account.as_deref() {
+        match auth_service.load_token(login)? {
+            Some(token) => auth_service.validate_token(&token).await.ok(),
+            None => None,
+        }
+    } else {
+        None
+    };
     if args.dry_run {
         println!("Dry-run is enabled; no Git operations will be executed.");
     }
-    guihub_tui::run(config, paths, i18n, version).context("running GuiHub terminal interface")?;
+    tokio::task::block_in_place(|| {
+        guihub_tui::run(config, paths, i18n, version, auth_service, initial_user)
+    })
+    .context("running GuiHub terminal interface")?;
     Ok(())
 }
 
@@ -183,7 +197,7 @@ fn install_panic_hook() {
         let _ = execute!(
             io::stdout(),
             LeaveAlternateScreen,
-            crossterm::event::DisableMouseCapture
+            crossterm::event::DisableBracketedPaste
         );
         // Do not print panic payloads: they may contain sensitive command details.
         eprintln!("GuiHub encountered an unexpected error. See ~/.local/share/guihub/guihub.log for details.");

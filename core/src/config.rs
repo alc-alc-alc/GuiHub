@@ -8,8 +8,9 @@ use thiserror::Error;
 pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_account: Option<String>,
     pub theme: ThemeKind,
-    pub mouse: bool,
     pub ascii: bool,
     pub refresh_interval_secs: u64,
     pub git_executable: String,
@@ -20,8 +21,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             language: None,
+            current_account: None,
             theme: ThemeKind::Dark,
-            mouse: false,
             ascii: false,
             refresh_interval_secs: 5,
             git_executable: "git".to_owned(),
@@ -79,7 +80,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         let config = Config {
             language: Some("ru".into()),
-            mouse: true,
+            ascii: true,
             ..Config::default()
         };
         config.save_to(&path).unwrap();

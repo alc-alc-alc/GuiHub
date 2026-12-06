@@ -1,0 +1,296 @@
+use reqwest::{header::ACCEPT, Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::PathBuf,
+    time::Duration,
+};
+use thiserror::Error;
+
+const SERVICE_NAME: &str = "guihub";
+const DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
+const DEVICE_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+const USER_API_URL: &str = "https://api.github.com/user";
+const USER_AGENT: &str = "GuiHub/0.1";
+
+#[derive(Debug, Error)]
+pub enum AuthError {
+    #[error("a GitHub OAuth client ID is required")]
+    ClientIdMissing,
+    #[error("GitHub rejected the credential")]
+    InvalidCredential,
+    #[error("GitHub authorization was denied")]
+    Denied,
+    #[error("GitHub device authorization expired")]
+    Expired,
+    #[error("GitHub authorization is still pending")]
+    Pending,
+    #[error("GitHub temporarily asked the client to slow down")]
+    SlowDown,
+    #[error("GitHub request failed")]
+    Network,
+    #[error("GitHub returned an unexpected response")]
+    Response,
+    #[error("could not access token storage: {0}")]
+    Storage(#[from] std::io::Error),
+}
+
+#[derive(Clone)]
+pub struct AuthService {
+    client: Client,
+    data_dir: PathBuf,
+}
+
+pub struct DeviceFlow {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+pub enum DevicePoll {
+    Pending,
+    SlowDown,
+    AccessToken(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenStorage {
+    Keyring,
+    FileFallback,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct TokenFile {
+    #[serde(default)]
+    accounts: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct DeviceCodeResponse {
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    expires_in: u64,
+    interval: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct AccessTokenResponse {
+    access_token: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GithubUser {
+    login: String,
+}
+
+impl AuthService {
+    pub fn new(data_dir: impl Into<PathBuf>) -> Result<Self, AuthError> {
+        let client = Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|_| AuthError::Network)?;
+        Ok(Self {
+            client,
+            data_dir: data_dir.into(),
+        })
+    }
+
+    pub async fn start_device_flow(&self, client_id: &str) -> Result<DeviceFlow, AuthError> {
+        if client_id.trim().is_empty() {
+            return Err(AuthError::ClientIdMissing);
+        }
+        let response = self
+            .client
+            .post(DEVICE_CODE_URL)
+            .header(ACCEPT, "application/json")
+            .form(&[("client_id", client_id), ("scope", "repo read:org")])
+            .send()
+            .await
+            .map_err(|_| AuthError::Network)?;
+        if !response.status().is_success() {
+            return Err(AuthError::Response);
+        }
+        let code: DeviceCodeResponse = response.json().await.map_err(|_| AuthError::Response)?;
+        Ok(DeviceFlow {
+            device_code: code.device_code,
+            user_code: code.user_code,
+            verification_uri: code.verification_uri,
+            expires_in: code.expires_in,
+            interval: code.interval.unwrap_or(5).max(1),
+        })
+    }
+
+    pub async fn poll_device_flow(
+        &self,
+        client_id: &str,
+        device_code: &str,
+    ) -> Result<DevicePoll, AuthError> {
+        let response = self
+            .client
+            .post(DEVICE_TOKEN_URL)
+            .header(ACCEPT, "application/json")
+            .form(&[
+                ("client_id", client_id),
+                ("device_code", device_code),
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ])
+            .send()
+            .await
+            .map_err(|_| AuthError::Network)?;
+        let status = response.status();
+        if !status.is_success() && status != StatusCode::BAD_REQUEST {
+            return Err(AuthError::Response);
+        }
+        let body: AccessTokenResponse = response.json().await.map_err(|_| AuthError::Response)?;
+        if let Some(token) = body.access_token {
+            return Ok(DevicePoll::AccessToken(token));
+        }
+        match body.error.as_deref() {
+            Some("authorization_pending") => Ok(DevicePoll::Pending),
+            Some("slow_down") => Ok(DevicePoll::SlowDown),
+            Some("expired_token") => Err(AuthError::Expired),
+            Some("access_denied") => Err(AuthError::Denied),
+            _ => Err(AuthError::Response),
+        }
+    }
+
+    pub async fn validate_token(&self, token: &str) -> Result<String, AuthError> {
+        let response = self
+            .client
+            .get(USER_API_URL)
+            .header(ACCEPT, "application/vnd.github+json")
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|_| AuthError::Network)?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            return Err(AuthError::InvalidCredential);
+        }
+        if !response.status().is_success() {
+            return Err(AuthError::Response);
+        }
+        let user: GithubUser = response.json().await.map_err(|_| AuthError::Response)?;
+        Ok(user.login)
+    }
+
+    /// Returns the backend used. Tokens never enter logs or configuration.
+    pub fn store_token(&self, login: &str, token: &str) -> Result<TokenStorage, AuthError> {
+        if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, login) {
+            if entry.set_password(token).is_ok() {
+                let _ = self.remove_fallback_account(login);
+                return Ok(TokenStorage::Keyring);
+            }
+        }
+        let mut file = self.read_token_file()?;
+        file.accounts.insert(login.to_owned(), token.to_owned());
+        self.write_token_file(&file)?;
+        Ok(TokenStorage::FileFallback)
+    }
+
+    pub fn load_token(&self, login: &str) -> Result<Option<String>, AuthError> {
+        if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, login) {
+            if let Ok(token) = entry.get_password() {
+                return Ok(Some(token));
+            }
+        }
+        Ok(self.read_token_file()?.accounts.remove(login))
+    }
+
+    pub fn delete_token(&self, login: &str) -> Result<(), AuthError> {
+        if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, login) {
+            let _ = entry.delete_credential();
+        }
+        self.remove_fallback_account(login)
+    }
+
+    fn token_file(&self) -> PathBuf {
+        self.data_dir.join("tokens.toml")
+    }
+
+    fn read_token_file(&self) -> Result<TokenFile, AuthError> {
+        let path = self.token_file();
+        match fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).map_err(|_| AuthError::Response),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(TokenFile::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn write_token_file(&self, tokens: &TokenFile) -> Result<(), AuthError> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        fs::create_dir_all(&self.data_dir)?;
+        let path = self.token_file();
+        let temporary = self.data_dir.join("tokens.toml.tmp");
+        let contents = toml::to_string(tokens).map_err(|_| AuthError::Response)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&temporary, &path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+
+    fn remove_fallback_account(&self, login: &str) -> Result<(), AuthError> {
+        let path = self.token_file();
+        if !path.exists() {
+            return Ok(());
+        }
+        let mut file = self.read_token_file()?;
+        file.accounts.remove(login);
+        if file.accounts.is_empty() {
+            fs::remove_file(path)?;
+        } else {
+            self.write_token_file(&file)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_token_file_is_private_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = AuthService::new(dir.path()).unwrap();
+        let mut tokens = TokenFile::default();
+        tokens
+            .accounts
+            .insert("sample-user".into(), "fake-test-token".into());
+        auth.write_token_file(&tokens).unwrap();
+        assert_eq!(
+            auth.read_token_file()
+                .unwrap()
+                .accounts
+                .get("sample-user")
+                .map(String::as_str),
+            Some("fake-test-token")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.path().join("tokens.toml"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        auth.remove_fallback_account("sample-user").unwrap();
+        assert!(!dir.path().join("tokens.toml").exists());
+    }
+}

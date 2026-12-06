@@ -6,6 +6,7 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use guihub_core::{
+    auth::{AuthError, AuthService, DevicePoll, TokenStorage},
     config::Config,
     i18n::{I18n, LanguageInfo},
     paths::AppPaths,
@@ -27,6 +28,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tracing::info;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -66,6 +68,29 @@ impl Mode {
     }
 }
 
+enum LoginStage {
+    Options,
+    PatEntry,
+    StartingDevice,
+    DevicePrompt {
+        user_code: String,
+        verification_uri: String,
+    },
+    Authenticating,
+}
+
+enum AuthEvent {
+    DevicePrompt {
+        user_code: String,
+        verification_uri: String,
+    },
+    Success {
+        login: String,
+        storage: TokenStorage,
+    },
+    Failed(&'static str),
+}
+
 struct AppState {
     config: Config,
     paths: AppPaths,
@@ -74,6 +99,12 @@ struct AppState {
     mode: Mode,
     login_screen: bool,
     login_selection: usize,
+    login_stage: LoginStage,
+    pat_input: String,
+    login_cancel: Option<Arc<AtomicBool>>,
+    auth_service: AuthService,
+    auth_sender: UnboundedSender<AuthEvent>,
+    auth_user: Option<String>,
     settings_selection: usize,
     settings_editing: bool,
     edit_buffer: String,
@@ -98,6 +129,13 @@ impl AppState {
         self.languages = I18n::available(Some(&self.paths.config_dir.join("lang")));
     }
     fn update(&mut self, event: Event) {
+        if let Event::Paste(text) = event {
+            if self.login_screen && matches!(&self.login_stage, LoginStage::PatEntry) {
+                self.pat_input
+                    .extend(text.chars().filter(|character| !character.is_control()));
+            }
+            return;
+        }
         let Event::Key(key) = event else {
             return;
         };
@@ -145,14 +183,195 @@ impl AppState {
     }
 
     fn update_login(&mut self, code: KeyCode) {
+        if matches!(&self.login_stage, LoginStage::PatEntry) {
+            match code {
+                KeyCode::Esc => {
+                    self.login_stage = LoginStage::Options;
+                    self.pat_input.clear();
+                    self.status_message = None;
+                }
+                KeyCode::Enter => {
+                    let token = std::mem::take(&mut self.pat_input);
+                    self.start_pat_auth(token);
+                }
+                KeyCode::Backspace => {
+                    self.pat_input.pop();
+                }
+                KeyCode::Char(character) if !character.is_control() => {
+                    self.pat_input.push(character)
+                }
+                KeyCode::Char('q') => self.running = false,
+                _ => {}
+            }
+            return;
+        }
+        if matches!(
+            &self.login_stage,
+            LoginStage::StartingDevice | LoginStage::DevicePrompt { .. }
+        ) {
+            match code {
+                KeyCode::Esc => self.cancel_device_login(),
+                KeyCode::Char('q') => self.running = false,
+                _ => {}
+            }
+            return;
+        }
+        if matches!(&self.login_stage, LoginStage::Authenticating) {
+            match code {
+                KeyCode::Esc => self.cancel_login(),
+                KeyCode::Char('q') => self.running = false,
+                _ => {}
+            }
+            return;
+        }
         match code {
             KeyCode::Up => self.login_selection = self.login_selection.saturating_sub(1),
             KeyCode::Down => self.login_selection = (self.login_selection + 1).min(2),
-            KeyCode::Enter if self.login_selection == 2 => self.login_screen = false,
-            KeyCode::Enter => self.status_message = Some(self.tr("login.unavailable")),
+            KeyCode::Enter => match self.login_selection {
+                0 => self.start_device_login(),
+                1 => {
+                    self.login_stage = LoginStage::PatEntry;
+                    self.pat_input.clear();
+                    self.status_message = None;
+                }
+                _ => self.login_screen = false,
+            },
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('q') | KeyCode::Esc => self.running = false,
             _ => {}
+        }
+    }
+
+    fn start_device_login(&mut self) {
+        let client_id = std::env::var("GUIHUB_CLIENT_ID").unwrap_or_default();
+        if client_id.trim().is_empty() {
+            self.status_message = Some(self.tr("login.client_id_missing"));
+            return;
+        }
+        self.status_message = None;
+        self.login_stage = LoginStage::StartingDevice;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.login_cancel = Some(Arc::clone(&cancelled));
+        let service = self.auth_service.clone();
+        let sender = self.auth_sender.clone();
+        tokio::spawn(async move {
+            let flow = match service.start_device_flow(&client_id).await {
+                Ok(flow) => flow,
+                Err(error) => {
+                    if !cancelled.load(Ordering::Relaxed) {
+                        let _ = sender.send(AuthEvent::Failed(auth_error_key(&error)));
+                    }
+                    return;
+                }
+            };
+            if cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            let _ = sender.send(AuthEvent::DevicePrompt {
+                user_code: flow.user_code.clone(),
+                verification_uri: flow.verification_uri.clone(),
+            });
+            let expires_at = tokio::time::Instant::now() + Duration::from_secs(flow.expires_in);
+            let mut interval = flow.interval;
+            loop {
+                if cancelled.load(Ordering::Relaxed) {
+                    return;
+                }
+                if tokio::time::Instant::now() >= expires_at {
+                    let _ = sender.send(AuthEvent::Failed("login.expired"));
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(interval)).await;
+                match service
+                    .poll_device_flow(&client_id, &flow.device_code)
+                    .await
+                {
+                    Ok(DevicePoll::Pending) => {}
+                    Ok(DevicePoll::SlowDown) => interval = interval.saturating_add(5),
+                    Ok(DevicePoll::AccessToken(token)) => {
+                        if cancelled.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        complete_authentication(service, token, sender, Some(cancelled)).await;
+                        return;
+                    }
+                    Err(error) => {
+                        if !cancelled.load(Ordering::Relaxed) {
+                            let _ = sender.send(AuthEvent::Failed(auth_error_key(&error)));
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    fn start_pat_auth(&mut self, token: String) {
+        if token.trim().is_empty() {
+            self.status_message = Some(self.tr("login.empty_token"));
+            self.login_stage = LoginStage::PatEntry;
+            return;
+        }
+        self.status_message = None;
+        self.login_stage = LoginStage::Authenticating;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.login_cancel = Some(Arc::clone(&cancelled));
+        let service = self.auth_service.clone();
+        let sender = self.auth_sender.clone();
+        tokio::spawn(async move {
+            complete_authentication(service, token, sender, Some(cancelled)).await;
+        });
+    }
+
+    fn cancel_device_login(&mut self) {
+        self.cancel_login();
+    }
+
+    fn cancel_login(&mut self) {
+        if let Some(cancelled) = self.login_cancel.take() {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        self.login_stage = LoginStage::Options;
+        self.status_message = None;
+    }
+
+    fn handle_auth(&mut self, event: AuthEvent) {
+        match event {
+            AuthEvent::DevicePrompt {
+                user_code,
+                verification_uri,
+            } => {
+                self.login_stage = LoginStage::DevicePrompt {
+                    user_code,
+                    verification_uri,
+                };
+            }
+            AuthEvent::Success { login, storage } => {
+                self.auth_user = Some(login.clone());
+                self.config.current_account = Some(login.clone());
+                self.login_screen = false;
+                self.login_stage = LoginStage::Options;
+                self.login_cancel = None;
+                self.status_message = Some(if storage == TokenStorage::FileFallback {
+                    self.tr("login.keyring_warning")
+                } else {
+                    self.i18n
+                        .translate_with("login.signed_in", &[("login", &login)])
+                });
+                if let Err(error) = self.config.save(&self.paths) {
+                    self.status_message =
+                        Some(self.i18n.translate_with(
+                            "settings.save_failed",
+                            &[("error", &error.to_string())],
+                        ));
+                }
+            }
+            AuthEvent::Failed(key) => {
+                self.login_stage = LoginStage::Options;
+                self.login_cancel = None;
+                self.pat_input.clear();
+                self.status_message = Some(self.tr(key));
+            }
         }
     }
 
@@ -164,9 +383,9 @@ impl AppState {
                     self.edit_buffer.clear();
                 }
                 KeyCode::Enter => {
-                    if self.settings_selection == 5 {
+                    if self.settings_selection == 4 {
                         self.config.git_executable.clone_from(&self.edit_buffer);
-                    } else if self.settings_selection == 6 {
+                    } else if self.settings_selection == 5 {
                         self.config.default_branch.clone_from(&self.edit_buffer);
                     }
                     self.settings_editing = false;
@@ -183,18 +402,18 @@ impl AppState {
         }
         match code {
             KeyCode::Up => self.settings_selection = self.settings_selection.saturating_sub(1),
-            KeyCode::Down => self.settings_selection = (self.settings_selection + 1).min(7),
+            KeyCode::Down => self.settings_selection = (self.settings_selection + 1).min(6),
             KeyCode::Left => self.change_setting(-1),
             KeyCode::Right => self.change_setting(1),
             KeyCode::Enter => {
-                if self.settings_selection == 5 || self.settings_selection == 6 {
-                    self.edit_buffer = if self.settings_selection == 5 {
+                if self.settings_selection == 4 || self.settings_selection == 5 {
+                    self.edit_buffer = if self.settings_selection == 4 {
                         self.config.git_executable.clone()
                     } else {
                         self.config.default_branch.clone()
                     };
                     self.settings_editing = true;
-                } else if self.settings_selection == 7 {
+                } else if self.settings_selection == 6 {
                     self.save_settings();
                 } else {
                     self.change_setting(1);
@@ -238,9 +457,8 @@ impl AppState {
                 self.config.language = Some(self.languages[next].code.clone());
                 self.refresh_i18n();
             }
-            2 => self.config.mouse = !self.config.mouse,
-            3 => self.config.ascii = !self.config.ascii,
-            4 => {
+            2 => self.config.ascii = !self.config.ascii,
+            3 => {
                 const INTERVALS: [u64; 5] = [1, 2, 5, 10, 30];
                 let idx = INTERVALS
                     .iter()
@@ -269,6 +487,55 @@ impl AppState {
             }
         }
     }
+}
+
+fn auth_error_key(error: &AuthError) -> &'static str {
+    match error {
+        AuthError::ClientIdMissing => "login.client_id_missing",
+        AuthError::InvalidCredential => "login.invalid_token",
+        AuthError::Denied => "login.denied",
+        AuthError::Expired => "login.expired",
+        _ => "login.auth_failed",
+    }
+}
+
+async fn complete_authentication(
+    service: AuthService,
+    token: String,
+    sender: UnboundedSender<AuthEvent>,
+    cancelled: Option<Arc<AtomicBool>>,
+) {
+    let login = match service.validate_token(&token).await {
+        Ok(login) => login,
+        Err(error) => {
+            if !cancelled
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                let _ = sender.send(AuthEvent::Failed(auth_error_key(&error)));
+            }
+            return;
+        }
+    };
+    if cancelled
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    {
+        return;
+    }
+    let store_service = service.clone();
+    let store_login = login.clone();
+    let storage =
+        match tokio::task::spawn_blocking(move || store_service.store_token(&store_login, &token))
+            .await
+        {
+            Ok(Ok(storage)) => storage,
+            _ => {
+                let _ = sender.send(AuthEvent::Failed("login.storage_failed"));
+                return;
+            }
+        };
+    let _ = sender.send(AuthEvent::Success { login, storage });
 }
 
 pub fn show_git_error(message: &str, i18n: &I18n) -> Result<(), io::Error> {
@@ -320,19 +587,28 @@ pub fn run(
     paths: AppPaths,
     i18n: I18n,
     git_version: String,
+    auth_service: AuthService,
+    initial_user: Option<String>,
 ) -> Result<(), io::Error> {
     let stop_requested = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop_requested))?;
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop_requested))?;
     let mut terminal = setup_terminal()?;
+    let (auth_sender, mut auth_receiver) = mpsc::unbounded_channel();
     let mut app = AppState {
         config,
         paths,
         i18n,
         languages: Vec::new(),
         mode: Mode::Dashboard,
-        login_screen: true,
+        login_screen: initial_user.is_none(),
         login_selection: 0,
+        login_stage: LoginStage::Options,
+        pat_input: String::new(),
+        login_cancel: None,
+        auth_service,
+        auth_sender,
+        auth_user: initial_user,
         settings_selection: 0,
         settings_editing: false,
         edit_buffer: String::new(),
@@ -343,11 +619,10 @@ pub fn run(
     };
     app.languages = I18n::available(Some(&app.paths.config_dir.join("lang")));
     let loop_result = (|| -> Result<(), io::Error> {
-        let mut mouse_enabled = app.config.mouse;
-        if mouse_enabled {
-            let _ = crossterm::execute!(io::stdout(), event::EnableMouseCapture);
-        }
         while app.running && !stop_requested.load(Ordering::Relaxed) {
+            while let Ok(message) = auth_receiver.try_recv() {
+                app.handle_auth(message);
+            }
             terminal.draw(|frame| view(frame, &app))?;
             if event::poll(Duration::from_millis(120))? {
                 let evt = event::read()?;
@@ -355,17 +630,6 @@ pub fn run(
                     info!("terminal resized");
                 }
                 app.update(evt);
-                if app.config.mouse != mouse_enabled {
-                    let mut stdout = io::stdout();
-                    let capture_result = if app.config.mouse {
-                        crossterm::execute!(stdout, event::EnableMouseCapture)
-                    } else {
-                        crossterm::execute!(stdout, event::DisableMouseCapture)
-                    };
-                    if capture_result.is_ok() {
-                        mouse_enabled = app.config.mouse;
-                    }
-                }
             }
         }
         Ok(())
@@ -379,7 +643,7 @@ pub fn run(
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>, io::Error> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    if let Err(error) = execute!(stdout, EnterAlternateScreen) {
+    if let Err(error) = execute!(stdout, EnterAlternateScreen, event::EnableBracketedPaste) {
         let _ = disable_raw_mode();
         return Err(error);
     }
@@ -387,7 +651,11 @@ fn setup_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>, io::Error>
         Ok(terminal) => Ok(terminal),
         Err(error) => {
             let _ = disable_raw_mode();
-            let _ = execute!(io::stdout(), LeaveAlternateScreen);
+            let _ = execute!(
+                io::stdout(),
+                LeaveAlternateScreen,
+                event::DisableBracketedPaste
+            );
             Err(error)
         }
     }
@@ -397,7 +665,7 @@ fn restore_terminal(mut terminal: Terminal<CrosstermBackend<io::Stdout>>) -> Res
     let alternate_screen = execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
-        event::DisableMouseCapture
+        event::DisableBracketedPaste,
     );
     let cursor = terminal.show_cursor();
     raw_mode.and(alternate_screen).and(cursor)
@@ -462,7 +730,6 @@ fn draw_login(frame: &mut Frame<'_>, app: &AppState) {
         .fg(rgb(theme.foreground))
         .bg(rgb(theme.background));
     let popup = centered_rect(82, 72, area);
-    let labels = ["login.github", "login.pat", "login.continue"];
     let mut lines = vec![
         Line::from(""),
         Line::from(Span::styled(
@@ -472,33 +739,63 @@ fn draw_login(frame: &mut Frame<'_>, app: &AppState) {
         Line::from(app.tr("login.subtitle")),
         Line::from(""),
     ];
-    for (index, key) in labels.iter().enumerate() {
-        let selected = index == app.login_selection;
-        let label_style = if selected {
-            base.fg(rgb(theme.background))
-                .bg(rgb(theme.accent))
-                .add_modifier(Modifier::BOLD)
-        } else {
-            base
-        };
-        let mut spans = vec![Span::styled(
-            format!(" {} {} ", if selected { "›" } else { " " }, app.tr(key)),
-            label_style,
-        )];
-        if index < 2 {
-            spans.push(Span::styled(
-                format!(" ({})", app.tr("login.coming_soon")),
-                base.fg(rgb(theme.warning)),
-            ));
+    match &app.login_stage {
+        LoginStage::Options => {
+            let labels = ["login.github", "login.pat", "login.continue"];
+            for (index, key) in labels.iter().enumerate() {
+                let selected = index == app.login_selection;
+                let style = if selected {
+                    base.fg(rgb(theme.background))
+                        .bg(rgb(theme.accent))
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    base
+                };
+                lines.push(Line::from(Span::styled(
+                    format!(" {} {}", if selected { "›" } else { " " }, app.tr(key)),
+                    style,
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(app.tr("login.hint")));
         }
-        lines.push(Line::from(spans));
+        LoginStage::PatEntry => {
+            let masked = "•".repeat(app.pat_input.chars().count());
+            lines.push(Line::from(app.tr("login.token_prompt")));
+            lines.push(Line::from(Span::styled(
+                format!("  {masked}▏"),
+                base.fg(rgb(theme.accent)).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(app.tr("login.pat_hint")));
+        }
+        LoginStage::StartingDevice | LoginStage::Authenticating => {
+            lines.push(Line::from(Span::styled(
+                app.tr("login.waiting"),
+                base.fg(rgb(theme.warning)).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(app.tr("login.cancel_hint")));
+        }
+        LoginStage::DevicePrompt {
+            user_code,
+            verification_uri,
+        } => {
+            lines.push(Line::from(app.tr("login.device_instructions")));
+            lines.push(Line::from(Span::styled(
+                app.i18n
+                    .translate_with("login.device_code", &[("code", user_code)]),
+                base.fg(rgb(theme.accent)).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(Span::styled(
+                verification_uri.clone(),
+                base.fg(rgb(theme.success)),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(app.tr("login.cancel_hint")));
+        }
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        app.tr("login.hint"),
-        base.fg(rgb(theme.warning)),
-    )));
     if let Some(message) = &app.status_message {
+        lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             message.clone(),
             base.fg(rgb(theme.warning)),
@@ -527,7 +824,12 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &AppState, base: Style, t
                 base.fg(rgb(theme.accent)).add_modifier(Modifier::BOLD),
             ),
             Span::styled("│ ", base),
-            Span::styled(app.tr("header.user"), base.add_modifier(Modifier::BOLD)),
+            Span::styled(
+                app.auth_user
+                    .clone()
+                    .unwrap_or_else(|| app.tr("header.user")),
+                base.add_modifier(Modifier::BOLD),
+            ),
             Span::raw("  │  "),
             Span::styled(
                 format!("Git {}", app.git_version),
@@ -671,11 +973,6 @@ fn settings_lines(app: &AppState, base: Style, theme: Theme) -> Vec<Line<'static
         ThemeKind::Light => "settings.theme_light",
         ThemeKind::HighContrast => "settings.theme_contrast",
     });
-    let mouse = app.tr(if app.config.mouse {
-        "settings.mouse_on"
-    } else {
-        "settings.mouse_off"
-    });
     let ascii = app.tr(if app.config.ascii {
         "check.yes"
     } else {
@@ -684,7 +981,6 @@ fn settings_lines(app: &AppState, base: Style, theme: Theme) -> Vec<Line<'static
     let mut entries = vec![
         (app.tr("settings.theme"), theme_name),
         (app.tr("settings.language"), language),
-        (app.tr("settings.mouse"), mouse),
         (app.tr("settings.ascii"), ascii),
         (
             app.tr("settings.refresh"),
@@ -700,7 +996,7 @@ fn settings_lines(app: &AppState, base: Style, theme: Theme) -> Vec<Line<'static
         ),
         (app.tr("settings.save"), String::new()),
     ];
-    if app.settings_editing && app.settings_selection < 7 {
+    if app.settings_editing && app.settings_selection < 6 {
         entries[app.settings_selection].1 = format!("{}▏", app.edit_buffer);
     }
     let mut lines = vec![Line::from("")];
@@ -905,13 +1201,15 @@ fn truncate_display(text: &str, max_width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{truncate_display, AppState, Mode};
+    use super::{truncate_display, AppState, LoginStage, Mode};
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-    use guihub_core::{config::Config, i18n::I18n, paths::AppPaths};
+    use guihub_core::{auth::AuthService, config::Config, i18n::I18n, paths::AppPaths};
+    use tokio::sync::mpsc;
     use unicode_width::UnicodeWidthStr;
 
     fn test_state() -> AppState {
         let i18n = I18n::load("en", None);
+        let (auth_sender, _auth_receiver) = mpsc::unbounded_channel();
         AppState {
             config: Config::default(),
             paths: AppPaths::discover(),
@@ -920,6 +1218,12 @@ mod tests {
             mode: Mode::Settings,
             login_screen: true,
             login_selection: 0,
+            login_stage: LoginStage::Options,
+            pat_input: String::new(),
+            login_cancel: None,
+            auth_service: AuthService::new(std::env::temp_dir()).unwrap(),
+            auth_sender,
+            auth_user: None,
             settings_selection: 0,
             settings_editing: false,
             edit_buffer: String::new(),
@@ -942,6 +1246,17 @@ mod tests {
         state.update(key(KeyCode::Down));
         state.update(key(KeyCode::Enter));
         assert!(!state.login_screen);
+    }
+
+    #[test]
+    fn personal_token_paste_filters_control_characters_and_is_masked_in_state() {
+        let mut state = test_state();
+        state.login_stage = LoginStage::PatEntry;
+        state.update(Event::Paste("ghp_example\n\u{1b}token".into()));
+        assert_eq!(state.pat_input, "ghp_exampletoken");
+        state.update(key(KeyCode::Esc));
+        assert!(state.pat_input.is_empty());
+        assert!(matches!(state.login_stage, LoginStage::Options));
     }
 
     #[test]
