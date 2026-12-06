@@ -19,6 +19,10 @@ const USER_AGENT: &str = "GuiHub/0.1";
 pub enum AuthError {
     #[error("a GitHub OAuth client ID is required")]
     ClientIdMissing,
+    #[error("GitHub rejected the OAuth client ID")]
+    InvalidClientId,
+    #[error("Device Flow is not enabled for this GitHub OAuth App")]
+    DeviceFlowDisabled,
     #[error("GitHub rejected the credential")]
     InvalidCredential,
     #[error("GitHub authorization was denied")]
@@ -85,6 +89,11 @@ struct AccessTokenResponse {
 }
 
 #[derive(Deserialize)]
+struct OAuthErrorResponse {
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct GithubUser {
     login: String,
 }
@@ -115,7 +124,12 @@ impl AuthService {
             .await
             .map_err(|_| AuthError::Network)?;
         if !response.status().is_success() {
-            return Err(AuthError::Response);
+            let error = response
+                .json::<OAuthErrorResponse>()
+                .await
+                .ok()
+                .and_then(|body| body.error);
+            return Err(map_oauth_error(error.as_deref()));
         }
         let code: DeviceCodeResponse = response.json().await.map_err(|_| AuthError::Response)?;
         Ok(DeviceFlow {
@@ -146,10 +160,15 @@ impl AuthService {
             .map_err(|_| AuthError::Network)?;
         let status = response.status();
         if !status.is_success() && status != StatusCode::BAD_REQUEST {
-            return Err(AuthError::Response);
+            let error = response
+                .json::<OAuthErrorResponse>()
+                .await
+                .ok()
+                .and_then(|body| body.error);
+            return Err(map_oauth_error(error.as_deref()));
         }
         let body: AccessTokenResponse = response.json().await.map_err(|_| AuthError::Response)?;
-        if let Some(token) = body.access_token {
+        if let Some(token) = body.access_token.filter(|token| !token.is_empty()) {
             return Ok(DevicePoll::AccessToken(token));
         }
         match body.error.as_deref() {
@@ -157,7 +176,7 @@ impl AuthService {
             Some("slow_down") => Ok(DevicePoll::SlowDown),
             Some("expired_token") => Err(AuthError::Expired),
             Some("access_denied") => Err(AuthError::Denied),
-            _ => Err(AuthError::Response),
+            error => Err(map_oauth_error(error)),
         }
     }
 
@@ -259,9 +278,31 @@ impl AuthService {
     }
 }
 
+fn map_oauth_error(error: Option<&str>) -> AuthError {
+    match error {
+        Some("incorrect_client_credentials") | Some("invalid_client") => AuthError::InvalidClientId,
+        Some("device_flow_disabled") | Some("unsupported_grant_type") => {
+            AuthError::DeviceFlowDisabled
+        }
+        _ => AuthError::Response,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oauth_configuration_errors_are_actionable() {
+        assert!(matches!(
+            map_oauth_error(Some("incorrect_client_credentials")),
+            AuthError::InvalidClientId
+        ));
+        assert!(matches!(
+            map_oauth_error(Some("device_flow_disabled")),
+            AuthError::DeviceFlowDisabled
+        ));
+    }
 
     #[test]
     fn fallback_token_file_is_private_and_round_trips() {

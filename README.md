@@ -67,8 +67,11 @@ GuiHub uses GitHub's OAuth Device Flow. It never asks for your GitHub password o
 1. On the page that opens, create an OAuth App named **GuiHub**.
 2. Set the homepage URL to `https://github.com/alc-alc-alc/GuiHub`.
 3. Set the callback URL to `http://localhost` (Device Flow does not use the callback).
-4. Enable **Device Flow**, create the app, and copy its **Client ID** (not a Client Secret) into GuiHub.
-5. GuiHub opens GitHub's device authorization page. Sign in on GitHub, complete any 2FA there, and enter the one-time code shown in the TUI.
+4. Create the app. In its **Optional features** settings, enable **Device Flow**.
+5. Copy the app's **Client ID** (not a Client Secret) into GuiHub.
+6. GuiHub opens GitHub's device authorization page. Sign in on GitHub, complete any 2FA there, and enter the one-time code shown in the TUI.
+
+If the browser confirms the device but GuiHub reports an error, verify that the saved value is the OAuth App's **Client ID** and that **Device Flow** is enabled under **Optional features**. Also make sure your network or proxy allows both `github.com` and `api.github.com`; GuiHub calls the latter to validate the authorized account. The Client Secret is not used.
 
 The Device Flow asks for `repo` and `read:org`. GuiHub also accepts a personal access token in the masked login field; it is validated with the GitHub `/user` endpoint before it is saved. The `delete_repo` scope is not requested during sign-in.
 
