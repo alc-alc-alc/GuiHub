@@ -6,7 +6,9 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use guihub_core::{
-    auth::{ApiRateLimit, ApiStatus, AuthError, AuthService, DevicePoll, TokenStorage},
+    auth::{
+        ApiRateLimit, ApiStatus, AuthError, AuthService, DevicePoll, GithubRepository, TokenStorage,
+    },
     config::Config,
     git::{GitRunner, LocalRepositorySnapshot},
     i18n::{I18n, LanguageInfo},
@@ -96,6 +98,7 @@ enum AuthEvent {
 enum DashboardEvent {
     Snapshot(Option<LocalRepositorySnapshot>),
     Network(u64, ApiStatus),
+    Repositories(u64, Result<Vec<GithubRepository>, AuthError>),
 }
 
 struct AppState {
@@ -117,6 +120,11 @@ struct AppState {
     dashboard_sender: UnboundedSender<DashboardEvent>,
     repository: Option<LocalRepositorySnapshot>,
     dashboard_loading: bool,
+    github_repositories: Vec<GithubRepository>,
+    repositories_loading: bool,
+    repositories_error: Option<&'static str>,
+    repositories_generation: u64,
+    repositories_scroll: usize,
     network_online: Option<bool>,
     api_rate_limit: Option<ApiRateLimit>,
     network_probe_active: bool,
@@ -163,6 +171,29 @@ impl AppState {
             let _ = sender.send(DashboardEvent::Snapshot(snapshot));
         });
     }
+    fn refresh_github_repositories(&mut self) {
+        if self.repositories_loading {
+            return;
+        }
+        let Some(login) = self.auth_user.clone() else {
+            self.github_repositories.clear();
+            self.repositories_loading = false;
+            self.repositories_error = Some("repos.sign_in");
+            self.repositories_scroll = 0;
+            return;
+        };
+        self.repositories_loading = true;
+        self.repositories_error = None;
+        self.repositories_generation = self.repositories_generation.wrapping_add(1);
+        let generation = self.repositories_generation;
+        let service = self.auth_service.clone();
+        let sender = self.dashboard_sender.clone();
+        tokio::spawn(async move {
+            let repositories = service.list_user_repositories(&login).await;
+            let _ = sender.send(DashboardEvent::Repositories(generation, repositories));
+        });
+    }
+
     fn refresh_network(&mut self) {
         if self.network_probe_active {
             return;
@@ -220,9 +251,26 @@ impl AppState {
             self.update_settings(key.code);
             return;
         }
+        if self.mode == Mode::Repos {
+            match key.code {
+                KeyCode::Up => {
+                    self.repositories_scroll = self.repositories_scroll.saturating_sub(1);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.repositories_scroll = self
+                        .repositories_scroll
+                        .saturating_add(1)
+                        .min(self.github_repositories.len().saturating_sub(1));
+                    return;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Char('r') => {
                 self.refresh_dashboard();
+                self.refresh_github_repositories();
                 self.refresh_network();
             }
             KeyCode::Char('?') => self.help = true,
@@ -499,6 +547,7 @@ impl AppState {
                         ));
                 }
                 self.refresh_network();
+                self.refresh_github_repositories();
             }
             AuthEvent::Failed(key) => {
                 if matches!(
@@ -767,6 +816,11 @@ pub fn run(
         dashboard_sender,
         repository: None,
         dashboard_loading: false,
+        github_repositories: Vec::new(),
+        repositories_loading: false,
+        repositories_error: None,
+        repositories_generation: 0,
+        repositories_scroll: 0,
         network_online,
         api_rate_limit: None,
         network_probe_active: false,
@@ -781,6 +835,7 @@ pub fn run(
     };
     app.languages = I18n::available(Some(&app.paths.config_dir.join("lang")));
     app.refresh_dashboard();
+    app.refresh_github_repositories();
     app.refresh_network();
     let mut next_dashboard_refresh =
         Instant::now() + Duration::from_secs(app.config.refresh_interval_secs.max(1));
@@ -804,6 +859,28 @@ pub fn run(
                         app.network_probe_active = false;
                     }
                     DashboardEvent::Network(_, _) => {}
+                    DashboardEvent::Repositories(generation, result)
+                        if generation == app.repositories_generation =>
+                    {
+                        app.repositories_loading = false;
+                        match result {
+                            Ok(repositories) => {
+                                app.github_repositories = repositories;
+                                app.repositories_scroll = 0;
+                                app.repositories_error = None;
+                            }
+                            Err(error) => {
+                                app.repositories_error = Some(match error {
+                                    AuthError::UserApiNetwork | AuthError::Network => {
+                                        "repos.network_error"
+                                    }
+                                    AuthError::InvalidCredential => "repos.auth_error",
+                                    _ => "repos.load_error",
+                                });
+                            }
+                        }
+                    }
+                    DashboardEvent::Repositories(_, _) => {}
                 }
             }
             let now = Instant::now();
@@ -1124,37 +1201,6 @@ fn draw_sidebar(frame: &mut Frame<'_>, area: Rect, app: &AppState, base: Style, 
         app.tr(app.network_status_key())
     )));
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        app.tr("dashboard.repositories"),
-        base.add_modifier(Modifier::BOLD),
-    )));
-    if let Some(repository) = &app.repository {
-        let name = repository
-            .root
-            .file_name()
-            .unwrap_or(repository.root.as_os_str())
-            .to_string_lossy();
-        lines.push(Line::from(format!("  {}", safe_display(&name))));
-        lines.push(Line::from(format!(
-            "  {}: {}",
-            app.tr("dashboard.branch"),
-            safe_display(repository.status.branch.as_deref().unwrap_or("(detached)"))
-        )));
-        lines.push(Line::from(format!(
-            "  {}: {}",
-            app.tr("dashboard.working_tree"),
-            repository.status.entries.len()
-        )));
-    } else {
-        lines.push(Line::from(format!(
-            "  {}",
-            app.tr(if app.dashboard_loading {
-                "dashboard.loading_repository"
-            } else {
-                "dashboard.no_repository"
-            })
-        )));
-    }
     frame.render_widget(
         Paragraph::new(lines)
             .block(
@@ -1173,7 +1219,11 @@ fn draw_main(frame: &mut Frame<'_>, area: Rect, app: &AppState, base: Style, the
     let title = app.tr(app.mode.title_key());
     let lines = match app.mode {
         Mode::Dashboard => dashboard_lines(app, base, theme),
-        Mode::Repos => repository_lines(app),
+        Mode::Repos => repository_lines(
+            app,
+            area.height.saturating_sub(2) as usize,
+            area.width.saturating_sub(4) as usize,
+        ),
         Mode::Branches => branch_lines(app, base, theme),
         Mode::Changes => change_lines(app, area.width.saturating_sub(4) as usize),
         Mode::Log => history_lines(app),
@@ -1207,147 +1257,120 @@ fn dashboard_lines(app: &AppState, base: Style, theme: Theme) -> Vec<Line<'stati
         Line::from(format!("  {}", app.tr("dashboard.ready"))),
         Line::from(""),
     ];
-    let Some(repository) = &app.repository else {
+    if let Some(repository) = &app.repository {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", app.tr("dashboard.working_tree")),
+            base.add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(format!(
+            "  {} · {} · {} · {}",
+            app.i18n.translate_with(
+                "local_status.staged_count",
+                &[("count", &repository.status.staged_count().to_string())]
+            ),
+            app.i18n.translate_with(
+                "local_status.modified_count",
+                &[("count", &repository.status.unstaged_count().to_string())]
+            ),
+            app.i18n.translate_with(
+                "local_status.untracked_count",
+                &[("count", &repository.status.untracked_count().to_string())]
+            ),
+            app.i18n.translate_with(
+                "local_status.conflict_count",
+                &[("count", &repository.status.conflict_count().to_string())]
+            )
+        )));
+        if repository.status.entries.is_empty() {
+            lines.push(Line::from(format!("  {}", app.tr("dashboard.clean"))));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("  {}", app.tr("dashboard.local_activity")),
+            base.add_modifier(Modifier::BOLD),
+        )));
+        lines.push(activity_sparkline(
+            &repository.activity,
+            base,
+            theme,
+            app.config.ascii,
+        ));
+        if repository.activity.iter().all(|count| *count == 0) {
+            lines.push(Line::from(format!("  {}", app.tr("dashboard.no_activity"))));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("  {}", app.tr("dashboard.recent_commits")),
+            base.add_modifier(Modifier::BOLD),
+        )));
+        if repository.recent_commits.is_empty() {
+            lines.push(Line::from(format!("  {}", app.tr("dashboard.no_commits"))));
+        } else {
+            for commit in repository.recent_commits.iter().take(4) {
+                lines.push(Line::from(format!(
+                    "  {} {} — {}",
+                    &commit.hash[..commit.hash.len().min(7)],
+                    safe_display(&commit.author),
+                    safe_display(&commit.subject)
+                )));
+            }
+        }
+    } else {
         lines.push(Line::from(app.tr(if app.dashboard_loading {
             "dashboard.loading_repository"
         } else {
             "dashboard.no_repository"
         })));
-        return lines;
-    };
-    let repo_name = repository
-        .root
-        .file_name()
-        .unwrap_or(repository.root.as_os_str())
-        .to_string_lossy();
-    lines.push(Line::from(format!(
-        "  {}: {}",
-        app.tr("dashboard.repository"),
-        safe_display(&repo_name)
-    )));
-    lines.push(Line::from(format!(
-        "  {}: {}",
-        app.tr("dashboard.repo_path"),
-        safe_display(&repository.root.to_string_lossy())
-    )));
-    lines.push(Line::from(format!(
-        "  {}: {}",
-        app.tr("dashboard.branch"),
-        safe_display(repository.status.branch.as_deref().unwrap_or("(detached)"))
-    )));
-    if let Some(upstream) = &repository.status.upstream {
-        lines.push(Line::from(format!(
-            "  {}: {} · {} {} · {} {}",
-            app.tr("dashboard.upstream"),
-            safe_display(upstream),
-            repository.status.ahead,
-            app.tr("dashboard.ahead"),
-            repository.status.behind,
-            app.tr("dashboard.behind")
-        )));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        format!("  {}", app.tr("dashboard.working_tree")),
-        base.add_modifier(Modifier::BOLD),
-    )));
-    lines.push(Line::from(format!(
-        "  {} · {} · {} · {}",
-        app.i18n.translate_with(
-            "local_status.staged_count",
-            &[("count", &repository.status.staged_count().to_string())]
-        ),
-        app.i18n.translate_with(
-            "local_status.modified_count",
-            &[("count", &repository.status.unstaged_count().to_string())]
-        ),
-        app.i18n.translate_with(
-            "local_status.untracked_count",
-            &[("count", &repository.status.untracked_count().to_string())]
-        ),
-        app.i18n.translate_with(
-            "local_status.conflict_count",
-            &[("count", &repository.status.conflict_count().to_string())]
-        )
-    )));
-    if repository.status.entries.is_empty() {
-        lines.push(Line::from(format!("  {}", app.tr("dashboard.clean"))));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        format!("  {}", app.tr("dashboard.local_activity")),
-        base.add_modifier(Modifier::BOLD),
-    )));
-    lines.push(activity_sparkline(
-        &repository.activity,
-        base,
-        theme,
-        app.config.ascii,
-    ));
-    if repository.activity.iter().all(|count| *count == 0) {
-        lines.push(Line::from(format!("  {}", app.tr("dashboard.no_activity"))));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        format!("  {}", app.tr("dashboard.recent_commits")),
-        base.add_modifier(Modifier::BOLD),
-    )));
-    if repository.recent_commits.is_empty() {
-        lines.push(Line::from(format!("  {}", app.tr("dashboard.no_commits"))));
-    } else {
-        for commit in repository.recent_commits.iter().take(4) {
-            lines.push(Line::from(format!(
-                "  {} {} — {}",
-                &commit.hash[..commit.hash.len().min(7)],
-                safe_display(&commit.author),
-                safe_display(&commit.subject)
-            )));
-        }
     }
     lines
 }
 
-fn repository_lines(app: &AppState) -> Vec<Line<'static>> {
+fn repository_lines(app: &AppState, max_lines: usize, width: usize) -> Vec<Line<'static>> {
     let mut lines = vec![Line::from("")];
-    if let Some(repository) = &app.repository {
-        let name = repository
-            .root
-            .file_name()
-            .unwrap_or(repository.root.as_os_str())
-            .to_string_lossy();
-        lines.push(Line::from(format!(
-            "  {}: {}",
-            app.tr("dashboard.repository"),
-            safe_display(&name)
-        )));
-        lines.push(Line::from(format!(
-            "  {}: {}",
-            app.tr("dashboard.repo_path"),
-            safe_display(&repository.root.to_string_lossy())
-        )));
-        lines.push(Line::from(format!(
-            "  {}: {}",
-            app.tr("dashboard.branch"),
-            safe_display(repository.status.branch.as_deref().unwrap_or("(detached)"))
-        )));
-        lines.push(Line::from(format!(
-            "  {}",
-            app.tr("dashboard.working_tree")
-        )));
-        for entry in &repository.status.entries {
-            lines.push(Line::from(format!(
-                "  {}{} {}",
-                entry.index_status,
-                entry.worktree_status,
-                safe_display(&entry.path)
-            )));
-        }
-    } else {
-        lines.push(Line::from(app.tr(if app.dashboard_loading {
-            "dashboard.loading_repository"
+    if app.repositories_loading {
+        lines.push(Line::from(app.tr("repos.loading")));
+        return lines;
+    }
+    if let Some(error) = app.repositories_error {
+        lines.push(Line::from(app.tr(error)));
+        return lines;
+    }
+    if app.github_repositories.is_empty() {
+        lines.push(Line::from(app.tr("repos.empty")));
+        return lines;
+    }
+
+    lines.push(Line::from(app.i18n.translate_with(
+        "repos.list_title",
+        &[("count", &app.github_repositories.len().to_string())],
+    )));
+    let first = app
+        .repositories_scroll
+        .min(app.github_repositories.len().saturating_sub(1));
+    let visible_rows = max_lines.saturating_sub(lines.len());
+    for repository in app
+        .github_repositories
+        .iter()
+        .skip(first)
+        .take(visible_rows)
+    {
+        let visibility = app.tr(if repository.private {
+            "repos.private"
         } else {
-            "dashboard.no_repository"
-        })));
+            "repos.public"
+        });
+        let description = repository
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|description| !description.is_empty())
+            .map(|description| format!(" — {}", safe_display(description)))
+            .unwrap_or_default();
+        let row = format!(
+            "  [{visibility}] {}{description}",
+            safe_display(&repository.full_name)
+        );
+        lines.push(Line::from(truncate_display(&row, width)));
     }
     lines
 }
@@ -1549,11 +1572,6 @@ fn draw_details(frame: &mut Frame<'_>, area: Rect, app: &AppState, base: Style, 
         base.add_modifier(Modifier::BOLD),
     ))];
     if let Some(repository) = &app.repository {
-        rows.push(Line::from(format!(
-            "{}: {}",
-            app.tr("dashboard.branch"),
-            safe_display(repository.status.branch.as_deref().unwrap_or("(detached)"))
-        )));
         rows.push(Line::from(app.i18n.translate_with(
             "local_status.staged_count",
             &[("count", &repository.status.staged_count().to_string())],
@@ -1606,7 +1624,7 @@ fn draw_details(frame: &mut Frame<'_>, area: Rect, app: &AppState, base: Style, 
 }
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState, base: Style, theme: Theme) {
-    let keys: Vec<&str> = if area.width < 110 {
+    let mut keys: Vec<&str> = if area.width < 110 {
         vec![
             "help.modes",
             "dashboard.refresh_hint",
@@ -1627,6 +1645,10 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState, base: Style, t
             "hints.quit",
         ]
     };
+    if app.mode == Mode::Repos {
+        let insert_at = if area.width < 110 { 1 } else { 7 };
+        keys.insert(insert_at, "repos.scroll_hint");
+    }
     let chunks: Vec<Span> = keys
         .iter()
         .enumerate()
@@ -1764,6 +1786,11 @@ mod tests {
             dashboard_sender,
             repository: None,
             dashboard_loading: false,
+            github_repositories: Vec::new(),
+            repositories_loading: false,
+            repositories_error: None,
+            repositories_generation: 0,
+            repositories_scroll: 0,
             network_online: None,
             api_rate_limit: None,
             network_probe_active: false,

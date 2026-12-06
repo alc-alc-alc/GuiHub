@@ -2,7 +2,7 @@
 
 **GuiHub** is an open-source, keyboard-first terminal workspace for GitHub projects and local Git repositories. Its interface is designed around the fast, colorful, multi-panel feel of `btop`.
 
-> **Milestone status:** The current build includes first-run GitHub Device Flow/PAT sign-in, arrow-driven settings, diagnostics, and a local Git dashboard. When launched inside a worktree, it shows the current branch, upstream divergence, staged/unstaged/untracked/conflict counts, local branches, changed paths, recent commits, and a 14-day local commit sparkline. The header also queries GitHub's live `/rate_limit` endpoint (using the signed-in token when available). GitHub repository browsing, remote contribution activity, tracking actions, and mutating Git workflows are still in progress; local commit history is not represented as GitHub contribution activity.
+> **Milestone status:** The current build includes first-run GitHub Device Flow/PAT sign-in, arrow-driven settings, diagnostics, and local Git views for branch/upstream divergence, working-tree counts, local branches, changed paths, recent commits, and a 14-day local commit sparkline. The Dashboard omits the local repository name, path, and branch. The Repositories view lists all repositories visible to the signed-in GitHub account, fetching paginated results from the GitHub API; use `↑`/`↓` to scroll and `r` to refresh. The header also queries GitHub's live `/rate_limit` endpoint. Remote contribution activity, tracking actions, and mutating Git workflows are still in progress; local commit history is not represented as GitHub contribution activity.
 
 ## Requirements
 
@@ -38,7 +38,8 @@ GuiHub reads XDG paths through `directories`: configuration at `~/.config/guihub
 | --- | --- |
 | `1`–`7` | Dashboard, Repositories, Branches, Changes, Commit log, Tracking, Settings |
 | `Tab` | Next mode |
-| `r` | Refresh local repository and GitHub connectivity status |
+| `r` | Refresh local Git, GitHub repositories, and connectivity status |
+| Repositories: `↑` / `↓` | Scroll through the signed-in account's repository list |
 | `?` | Open/close help |
 | `q` / `Esc` | Back or quit |
 | `Ctrl+C` | Quit and restore the terminal |

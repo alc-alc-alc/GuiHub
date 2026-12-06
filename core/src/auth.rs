@@ -116,6 +116,13 @@ pub struct ApiStatus {
     pub rate_limit: Option<ApiRateLimit>,
 }
 
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct GithubRepository {
+    pub full_name: String,
+    pub private: bool,
+    pub description: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct RateLimitResponse {
     rate: RateLimitResource,
@@ -245,6 +252,56 @@ impl AuthService {
         }
     }
 
+    /// Returns every repository visible to the signed-in account, newest updates first.
+    pub async fn list_user_repositories(
+        &self,
+        login: &str,
+    ) -> Result<Vec<GithubRepository>, AuthError> {
+        let token = self
+            .load_token(login)?
+            .ok_or(AuthError::InvalidCredential)?;
+        let mut repositories = Vec::new();
+        let mut page: u32 = 1;
+        loop {
+            let page_string = page.to_string();
+            let response = self
+                .client
+                .get("https://api.github.com/user/repos")
+                .header(ACCEPT, "application/vnd.github+json")
+                .bearer_auth(&token)
+                .query(&[
+                    ("visibility", "all"),
+                    ("affiliation", "owner,collaborator,organization_member"),
+                    ("per_page", "100"),
+                    ("sort", "updated"),
+                    ("page", page_string.as_str()),
+                ])
+                .send()
+                .await
+                .map_err(|_| AuthError::UserApiNetwork)?;
+            if response.status() == StatusCode::UNAUTHORIZED {
+                return Err(AuthError::InvalidCredential);
+            }
+            if !response.status().is_success() {
+                return Err(AuthError::Response);
+            }
+            let page_repositories = response
+                .json::<Vec<GithubRepository>>()
+                .await
+                .map_err(|_| AuthError::Response)?;
+            let has_more = page_repositories.len() == 100;
+            repositories.extend(page_repositories);
+            if !has_more {
+                break;
+            }
+            let Some(next_page) = page.checked_add(1) else {
+                break;
+            };
+            page = next_page;
+        }
+        Ok(repositories)
+    }
+
     pub async fn validate_token(&self, token: &str) -> Result<String, AuthError> {
         let response = self
             .client
@@ -356,6 +413,20 @@ fn map_oauth_error(error: Option<&str>) -> AuthError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_user_repository_response() {
+        let repository: GithubRepository = serde_json::from_str(
+            r#"{"full_name":"octocat/Hello-World","private":false,"description":"A sample repository","html_url":"https://github.com/octocat/Hello-World"}"#,
+        )
+        .unwrap();
+        assert_eq!(repository.full_name, "octocat/Hello-World");
+        assert!(!repository.private);
+        assert_eq!(
+            repository.description.as_deref(),
+            Some("A sample repository")
+        );
+    }
 
     #[test]
     fn parses_github_rate_limit_response() {
