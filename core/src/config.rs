@@ -10,6 +10,9 @@ pub struct Config {
     pub language: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_account: Option<String>,
+    /// Public identifier for the user's GitHub OAuth App (not a secret).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github_client_id: Option<String>,
     pub theme: ThemeKind,
     pub ascii: bool,
     pub refresh_interval_secs: u64,
@@ -22,6 +25,7 @@ impl Default for Config {
         Self {
             language: None,
             current_account: None,
+            github_client_id: None,
             theme: ThemeKind::Dark,
             ascii: false,
             refresh_interval_secs: 5,
@@ -80,6 +84,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         let config = Config {
             language: Some("ru".into()),
+            github_client_id: Some("test-public-client-id".into()),
             ascii: true,
             ..Config::default()
         };

@@ -70,6 +70,7 @@ impl Mode {
 
 enum LoginStage {
     Options,
+    ClientIdEntry,
     PatEntry,
     StartingDevice,
     DevicePrompt {
@@ -100,6 +101,7 @@ struct AppState {
     login_screen: bool,
     login_selection: usize,
     login_stage: LoginStage,
+    client_id_input: String,
     pat_input: String,
     login_cancel: Option<Arc<AtomicBool>>,
     auth_service: AuthService,
@@ -130,9 +132,16 @@ impl AppState {
     }
     fn update(&mut self, event: Event) {
         if let Event::Paste(text) = event {
-            if self.login_screen && matches!(&self.login_stage, LoginStage::PatEntry) {
-                self.pat_input
-                    .extend(text.chars().filter(|character| !character.is_control()));
+            if self.login_screen {
+                match &self.login_stage {
+                    LoginStage::ClientIdEntry => self
+                        .client_id_input
+                        .extend(text.chars().filter(|character| !character.is_control())),
+                    LoginStage::PatEntry => self
+                        .pat_input
+                        .extend(text.chars().filter(|character| !character.is_control())),
+                    _ => {}
+                }
             }
             return;
         }
@@ -183,6 +192,46 @@ impl AppState {
     }
 
     fn update_login(&mut self, code: KeyCode) {
+        if matches!(&self.login_stage, LoginStage::ClientIdEntry) {
+            match code {
+                KeyCode::Esc => {
+                    self.login_stage = LoginStage::Options;
+                    self.client_id_input.clear();
+                    self.status_message = None;
+                }
+                KeyCode::Enter => {
+                    let client_id = self.client_id_input.trim().to_owned();
+                    if client_id.is_empty() {
+                        self.status_message = Some(self.tr("login.client_id_empty"));
+                        return;
+                    }
+                    self.config.github_client_id = Some(client_id);
+                    match self.config.save(&self.paths) {
+                        Ok(()) => {
+                            self.client_id_input.clear();
+                            self.login_stage = LoginStage::Options;
+                            self.status_message = None;
+                            self.start_device_login();
+                        }
+                        Err(error) => {
+                            self.status_message = Some(self.i18n.translate_with(
+                                "settings.save_failed",
+                                &[("error", &error.to_string())],
+                            ));
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.client_id_input.pop();
+                }
+                KeyCode::Char(character) if !character.is_control() => {
+                    self.client_id_input.push(character)
+                }
+                KeyCode::Char('q') => self.running = false,
+                _ => {}
+            }
+            return;
+        }
         if matches!(&self.login_stage, LoginStage::PatEntry) {
             match code {
                 KeyCode::Esc => {
@@ -243,9 +292,25 @@ impl AppState {
     }
 
     fn start_device_login(&mut self) {
-        let client_id = std::env::var("GUIHUB_CLIENT_ID").unwrap_or_default();
-        if client_id.trim().is_empty() {
-            self.status_message = Some(self.tr("login.client_id_missing"));
+        let client_id = std::env::var("GUIHUB_CLIENT_ID")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .or_else(|| self.config.github_client_id.clone())
+            .unwrap_or_default();
+        if client_id.is_empty() {
+            self.client_id_input.clear();
+            self.login_stage = LoginStage::ClientIdEntry;
+            self.status_message = None;
+            let _ = tokio::task::spawn_blocking(|| {
+                use std::process::{Command, Stdio};
+                let _ = Command::new("xdg-open")
+                    .arg("https://github.com/settings/applications/new")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            });
             return;
         }
         self.status_message = None;
@@ -616,6 +681,7 @@ pub fn run(
         login_screen: initial_user.is_none(),
         login_selection: 0,
         login_stage: LoginStage::Options,
+        client_id_input: String::new(),
         pat_input: String::new(),
         login_cancel: None,
         auth_service,
@@ -741,7 +807,7 @@ fn draw_login(frame: &mut Frame<'_>, app: &AppState) {
     let base = Style::default()
         .fg(rgb(theme.foreground))
         .bg(rgb(theme.background));
-    let popup = centered_rect(82, 72, area);
+    let popup = centered_rect(82, 86, area);
     let mut lines = vec![
         Line::from(""),
         Line::from(Span::styled(
@@ -770,6 +836,26 @@ fn draw_login(frame: &mut Frame<'_>, app: &AppState) {
             }
             lines.push(Line::from(""));
             lines.push(Line::from(app.tr("login.hint")));
+        }
+        LoginStage::ClientIdEntry => {
+            for key in [
+                "login.client_id_setup_title",
+                "login.client_id_setup_url",
+                "login.client_id_setup_step1",
+                "login.client_id_setup_step2",
+                "login.client_id_setup_step3",
+                "login.client_id_setup_step4",
+            ] {
+                lines.push(Line::from(app.tr(key)));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(app.tr("login.client_id_prompt")));
+            lines.push(Line::from(Span::styled(
+                format!("  {}▏", app.client_id_input),
+                base.fg(rgb(theme.accent)).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(app.tr("login.client_id_hint")));
         }
         LoginStage::PatEntry => {
             let masked = "•".repeat(app.pat_input.chars().count());
@@ -1231,6 +1317,7 @@ mod tests {
             login_screen: true,
             login_selection: 0,
             login_stage: LoginStage::Options,
+            client_id_input: String::new(),
             pat_input: String::new(),
             login_cancel: None,
             auth_service: AuthService::new(std::env::temp_dir()).unwrap(),
@@ -1258,6 +1345,17 @@ mod tests {
         state.update(key(KeyCode::Down));
         state.update(key(KeyCode::Enter));
         assert!(!state.login_screen);
+    }
+
+    #[test]
+    fn oauth_client_id_can_be_pasted_and_cancelled() {
+        let mut state = test_state();
+        state.login_stage = LoginStage::ClientIdEntry;
+        state.update(Event::Paste("Iv1.public-client-id\n".into()));
+        assert_eq!(state.client_id_input, "Iv1.public-client-id");
+        state.update(key(KeyCode::Esc));
+        assert!(state.client_id_input.is_empty());
+        assert!(matches!(state.login_stage, LoginStage::Options));
     }
 
     #[test]
