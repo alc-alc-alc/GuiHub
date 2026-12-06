@@ -2,7 +2,7 @@
 
 **GuiHub** is an open-source, keyboard-first terminal workspace for GitHub projects and local Git repositories. Its interface is designed around the fast, colorful, multi-panel feel of `btop`.
 
-> **Milestone status:** The current build includes a first-run sign-in screen with GitHub Device Flow and masked personal-token login, a responsive Ratatui shell, arrow-driven settings, embedded English and Russian strings, environment diagnostics, and the centralized system-Git runner. Repository workflows, tracking selection, branch operations, and live GitHub graphs are still in progress.
+> **Milestone status:** The current build includes first-run GitHub Device Flow/PAT sign-in, arrow-driven settings, diagnostics, and a local Git dashboard. When launched inside a worktree, it shows the current branch, upstream divergence, staged/unstaged/untracked/conflict counts, local branches, changed paths, recent commits, and a 14-day local commit sparkline. The header also queries GitHub's live `/rate_limit` endpoint (using the signed-in token when available). GitHub repository browsing, remote contribution activity, tracking actions, and mutating Git workflows are still in progress; local commit history is not represented as GitHub contribution activity.
 
 ## Requirements
 
@@ -30,7 +30,7 @@ cargo install guihub
 
 Release binaries and the AUR package will be published when release packaging lands. An initial `PKGBUILD` is planned in the packaging milestone.
 
-GuiHub reads XDG paths through `directories`: configuration at `~/.config/guihub/`, data/logs at `~/.local/share/guihub/`, and cache at the corresponding XDG cache location. Settings are persisted to `config.toml`; logs are written to `guihub.log`, not to the TUI.
+GuiHub reads XDG paths through `directories`: configuration at `~/.config/guihub/`, data/logs at `~/.local/share/guihub/`, and cache at the corresponding XDG cache location. Settings are persisted to `config.toml`; logs are written to `guihub.log`, not to the TUI. Launch GuiHub from inside a Git worktree to populate the dashboard with local branch, status, and commit activity; press `r` to refresh.
 
 ## Keybindings
 
@@ -38,6 +38,7 @@ GuiHub reads XDG paths through `directories`: configuration at `~/.config/guihub
 | --- | --- |
 | `1`–`7` | Dashboard, Repositories, Branches, Changes, Commit log, Tracking, Settings |
 | `Tab` | Next mode |
+| `r` | Refresh local repository and GitHub connectivity status |
 | `?` | Open/close help |
 | `q` / `Esc` | Back or quit |
 | `Ctrl+C` | Quit and restore the terminal |

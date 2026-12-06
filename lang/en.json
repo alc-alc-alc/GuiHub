@@ -18,8 +18,11 @@
     "user": "Not signed in",
     "network": "Network",
     "rate_limit": "API quota",
+    "not_loaded": "not queried",
+    "quota_value": "{remaining} / {limit} remaining",
     "online": "online",
     "offline": "offline",
+    "checking_network": "checking…",
     "mode": "Mode"
   },
   "tabs": {
@@ -37,8 +40,39 @@
     "activity": "Activity",
     "commits": "Commits",
     "repositories": "Repositories",
-    "no_activity": "No activity yet",
-    "placeholder": "Repository activity and contribution graphs will appear here."
+    "no_activity": "No commits in the last 14 days",
+    "placeholder": "Repository activity and contribution graphs will appear here.",
+    "no_repository": "No Git repository in the current directory. Launch GuiHub from a repository to inspect it.",
+    "loading_repository": "Inspecting local repository…",
+    "repository": "Repository",
+    "branch": "Branch",
+    "working_tree": "Working tree",
+    "staged": "Staged",
+    "modified": "Modified",
+    "untracked": "Untracked",
+    "conflicts": "Conflicts",
+    "upstream": "Upstream",
+    "ahead": "ahead",
+    "behind": "behind",
+    "local_activity": "Local commits · last 14 days",
+    "recent_commits": "Recent commits",
+    "no_commits": "No commits yet",
+    "clean": "Working tree clean",
+    "current_repo": "Current repository",
+    "repo_path": "Path",
+    "local_branches": "Local branches",
+    "no_branches": "No local branches",
+    "change_status": "XY status · path",
+    "refresh_hint": "r: refresh"
+  },
+  "local_status": {
+    "staged_count": "{count} staged",
+    "modified_count": "{count} modified",
+    "untracked_count": "{count} untracked",
+    "conflict_count": "{count} conflicts"
+  },
+  "tracking": {
+    "not_configured": "GitHub repository tracking is not connected yet; local repository status and activity are shown in the other tabs."
   },
   "settings": {
     "title": "Settings",

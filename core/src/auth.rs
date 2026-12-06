@@ -104,6 +104,29 @@ struct GithubUser {
     login: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApiRateLimit {
+    pub remaining: u64,
+    pub limit: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApiStatus {
+    pub online: bool,
+    pub rate_limit: Option<ApiRateLimit>,
+}
+
+#[derive(Deserialize)]
+struct RateLimitResponse {
+    rate: RateLimitResource,
+}
+
+#[derive(Deserialize)]
+struct RateLimitResource {
+    remaining: u64,
+    limit: u64,
+}
+
 impl AuthService {
     pub fn new(data_dir: impl Into<PathBuf>) -> Result<Self, AuthError> {
         let client = Client::builder()
@@ -183,6 +206,42 @@ impl AuthService {
             Some("expired_token") => Err(AuthError::Expired),
             Some("access_denied") => Err(AuthError::Denied),
             error => Err(map_oauth_error(error)),
+        }
+    }
+
+    /// Queries GitHub's live rate-limit endpoint; a stored account token is used when available.
+    /// Authentication material is only attached to the HTTPS request and is never returned or logged.
+    pub async fn api_status(&self, login: Option<&str>) -> ApiStatus {
+        let mut request = self
+            .client
+            .get("https://api.github.com/rate_limit")
+            .header(ACCEPT, "application/vnd.github+json");
+        if let Some(token) = login.and_then(|login| self.load_token(login).ok().flatten()) {
+            request = request.bearer_auth(token);
+        }
+        let Ok(response) = request.send().await else {
+            return ApiStatus {
+                online: false,
+                rate_limit: None,
+            };
+        };
+        if !response.status().is_success() {
+            return ApiStatus {
+                online: false,
+                rate_limit: None,
+            };
+        }
+        let rate_limit = response
+            .json::<RateLimitResponse>()
+            .await
+            .ok()
+            .map(|result| ApiRateLimit {
+                remaining: result.rate.remaining,
+                limit: result.rate.limit,
+            });
+        ApiStatus {
+            online: true,
+            rate_limit,
         }
     }
 
@@ -297,6 +356,16 @@ fn map_oauth_error(error: Option<&str>) -> AuthError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_github_rate_limit_response() {
+        let response: RateLimitResponse = serde_json::from_str(
+            r#"{"resources":{"core":{"limit":5000,"remaining":4321,"reset":1700000000}},"rate":{"limit":60,"remaining":42,"reset":1700000000}}"#,
+        )
+        .unwrap();
+        assert_eq!(response.rate.limit, 60);
+        assert_eq!(response.rate.remaining, 42);
+    }
 
     #[test]
     fn oauth_configuration_errors_are_actionable() {

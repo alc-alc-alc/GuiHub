@@ -8,7 +8,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 use tracing::{info, warn};
@@ -258,6 +258,76 @@ impl GitRunner {
             })
         }
     }
+
+    /// Inspects the Git repository in the process working directory using machine-readable Git output.
+    pub fn inspect_current_repository(&self) -> Result<Option<LocalRepositorySnapshot>, GitError> {
+        let timeout = Duration::from_secs(5);
+        let root_output = self.run(&["rev-parse", "--show-toplevel"], timeout, None)?;
+        if !root_output.success() {
+            return Ok(None);
+        }
+        let root = PathBuf::from(root_output.stdout_lossy().trim());
+        let git_dir_output = self.run(&["rev-parse", "--absolute-git-dir"], timeout, None)?;
+        if !git_dir_output.success() {
+            return Ok(None);
+        }
+        let repo = GitRepo::new(
+            PathBuf::from(git_dir_output.stdout_lossy().trim()),
+            root.clone(),
+        );
+        let status_output = self.run_checked(
+            Some(&repo),
+            &[
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--branch",
+                "--untracked-files=normal",
+            ],
+            timeout,
+        )?;
+        let status = parse_status_v2(&status_output.stdout)?;
+        let refs_format =
+            "--format=%(objectname)%09%(refname:short)%09%(upstream:short)%09%(subject)";
+        let refs_output = self.run_checked(
+            Some(&repo),
+            &["for-each-ref", refs_format, "refs/heads"],
+            timeout,
+        )?;
+        let branches = parse_for_each_ref(&refs_output.stdout)?;
+        let recent_output = self.run_checked(
+            Some(&repo),
+            &["log", "-8", "--format=%H%x1f%an%x1f%at%x1f%s", "-z"],
+            timeout,
+        )?;
+        let recent_commits = parse_log(&recent_output.stdout)?;
+        let activity_output = self.run_checked(
+            Some(&repo),
+            &["log", "--since=14.days.ago", "--format=%ct"],
+            timeout,
+        )?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .min(i64::MAX as u64) as i64;
+        let mut activity = vec![0; 14];
+        for timestamp in String::from_utf8_lossy(&activity_output.stdout).lines() {
+            if let Ok(timestamp) = timestamp.parse::<i64>() {
+                let days_ago = now.saturating_sub(timestamp).max(0) / 86_400;
+                if days_ago < activity.len() as i64 {
+                    activity[(activity.len() - 1 - days_ago as usize)] += 1;
+                }
+            }
+        }
+        Ok(Some(LocalRepositorySnapshot {
+            root,
+            status,
+            branches,
+            recent_commits,
+            activity,
+        }))
+    }
 }
 
 fn read_stream<R: Read + Send + 'static>(
@@ -367,9 +437,42 @@ pub struct StatusSummary {
     pub behind: usize,
     pub entries: Vec<StatusEntry>,
 }
+
+impl StatusSummary {
+    pub fn staged_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.index_status != '.' && !matches!(entry.kind, '?' | '!' | 'u'))
+            .count()
+    }
+
+    pub fn unstaged_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.worktree_status != '.' && !matches!(entry.kind, '?' | '!' | 'u'))
+            .count()
+    }
+
+    pub fn untracked_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.kind == '?')
+            .count()
+    }
+
+    pub fn conflict_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.kind == 'u')
+            .count()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusEntry {
     pub kind: char,
+    pub index_status: char,
+    pub worktree_status: char,
     pub path: String,
     pub original_path: Option<String>,
 }
@@ -414,6 +517,9 @@ pub fn parse_status_v2(data: &[u8]) -> Result<StatusSummary, GitError> {
                     b'2' => '2',
                     _ => 'u',
                 };
+                let xy = fields.get(1).copied().unwrap_or_default();
+                let index_status = xy.first().copied().map(char::from).unwrap_or('.');
+                let worktree_status = xy.get(1).copied().map(char::from).unwrap_or('.');
                 let original_path = if kind == '2' {
                     i += 1;
                     records
@@ -424,13 +530,18 @@ pub fn parse_status_v2(data: &[u8]) -> Result<StatusSummary, GitError> {
                 };
                 summary.entries.push(StatusEntry {
                     kind,
+                    index_status,
+                    worktree_status,
                     path: String::from_utf8_lossy(path).into_owned(),
                     original_path,
                 });
             }
         } else if rec.starts_with(b"? ") || rec.starts_with(b"! ") {
+            let kind = rec[0] as char;
             summary.entries.push(StatusEntry {
-                kind: rec[0] as char,
+                kind,
+                index_status: kind,
+                worktree_status: kind,
                 path: String::from_utf8_lossy(&rec[2..]).into_owned(),
                 original_path: None,
             });
@@ -479,6 +590,17 @@ pub struct LogRecord {
     pub timestamp: i64,
     pub subject: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalRepositorySnapshot {
+    pub root: PathBuf,
+    pub status: StatusSummary,
+    pub branches: Vec<RefRecord>,
+    pub recent_commits: Vec<LogRecord>,
+    /// Commit counts for the last 14 rolling days, oldest to newest.
+    pub activity: Vec<usize>,
+}
+
 /// Parse `git log --format=%H%x1f%an%x1f%at%x1f%s -z` output.
 pub fn parse_log(data: &[u8]) -> Result<Vec<LogRecord>, GitError> {
     data.split(|b| *b == 0)
@@ -535,12 +657,29 @@ mod tests {
 
     #[test]
     fn parses_porcelain_v2_branch_and_files() {
-        let bytes = b"# branch.oid abc\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -1\0? untracked.txt\0";
+        let bytes = b"# branch.oid abc\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -1\x001 M. N... 100644 100644 100644 aaaaaaa aaaaaaa staged.txt\x001 .M N... 100644 100644 100644 aaaaaaa aaaaaaa modified.txt\0? untracked.txt\0u UU N... 100644 100644 100644 100644 aaaaaaa aaaaaaa aaaaaaa conflict.txt\0";
         let status = parse_status_v2(bytes).unwrap();
         assert_eq!(status.branch.as_deref(), Some("main"));
         assert_eq!(status.upstream.as_deref(), Some("origin/main"));
         assert_eq!((status.ahead, status.behind), (2, 1));
-        assert_eq!(status.entries[0].path, "untracked.txt");
+        assert_eq!((status.staged_count(), status.unstaged_count()), (1, 1));
+        assert_eq!(status.untracked_count(), 1);
+        assert_eq!(status.conflict_count(), 1);
+        assert_eq!(
+            (
+                status.entries[0].index_status,
+                status.entries[0].worktree_status
+            ),
+            ('M', '.')
+        );
+        assert_eq!(
+            (
+                status.entries[1].index_status,
+                status.entries[1].worktree_status
+            ),
+            ('.', 'M')
+        );
+        assert_eq!(status.entries[2].path, "untracked.txt");
     }
 
     #[test]

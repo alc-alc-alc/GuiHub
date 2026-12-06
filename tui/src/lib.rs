@@ -6,8 +6,9 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use guihub_core::{
-    auth::{AuthError, AuthService, DevicePoll, TokenStorage},
+    auth::{ApiRateLimit, ApiStatus, AuthError, AuthService, DevicePoll, TokenStorage},
     config::Config,
+    git::{GitRunner, LocalRepositorySnapshot},
     i18n::{I18n, LanguageInfo},
     paths::AppPaths,
     theme::{Theme, ThemeKind},
@@ -26,7 +27,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tracing::info;
@@ -92,6 +93,11 @@ enum AuthEvent {
     Failed(&'static str),
 }
 
+enum DashboardEvent {
+    Snapshot(Option<LocalRepositorySnapshot>),
+    Network(u64, ApiStatus),
+}
+
 struct AppState {
     config: Config,
     paths: AppPaths,
@@ -107,6 +113,14 @@ struct AppState {
     auth_service: AuthService,
     auth_sender: UnboundedSender<AuthEvent>,
     auth_user: Option<String>,
+    git_runner: GitRunner,
+    dashboard_sender: UnboundedSender<DashboardEvent>,
+    repository: Option<LocalRepositorySnapshot>,
+    dashboard_loading: bool,
+    network_online: Option<bool>,
+    api_rate_limit: Option<ApiRateLimit>,
+    network_probe_active: bool,
+    network_generation: u64,
     settings_selection: usize,
     settings_editing: bool,
     edit_buffer: String,
@@ -123,12 +137,46 @@ impl AppState {
     fn tr(&self, key: &str) -> String {
         self.i18n.translate(key)
     }
+    fn network_status_key(&self) -> &'static str {
+        match self.network_online {
+            Some(true) => "header.online",
+            Some(false) => "header.offline",
+            None => "header.checking_network",
+        }
+    }
     fn refresh_i18n(&mut self) {
         self.i18n = I18n::load(
             self.config.language.as_deref().unwrap_or("en"),
             Some(&self.paths.config_dir.join("lang")),
         );
         self.languages = I18n::available(Some(&self.paths.config_dir.join("lang")));
+    }
+    fn refresh_dashboard(&mut self) {
+        if self.dashboard_loading {
+            return;
+        }
+        self.dashboard_loading = true;
+        let runner = self.git_runner.clone();
+        let sender = self.dashboard_sender.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let snapshot = runner.inspect_current_repository().ok().flatten();
+            let _ = sender.send(DashboardEvent::Snapshot(snapshot));
+        });
+    }
+    fn refresh_network(&mut self) {
+        if self.network_probe_active {
+            return;
+        }
+        self.network_probe_active = true;
+        self.network_generation = self.network_generation.wrapping_add(1);
+        let generation = self.network_generation;
+        let service = self.auth_service.clone();
+        let login = self.auth_user.clone();
+        let sender = self.dashboard_sender.clone();
+        tokio::spawn(async move {
+            let status = service.api_status(login.as_deref()).await;
+            let _ = sender.send(DashboardEvent::Network(generation, status));
+        });
     }
     fn update(&mut self, event: Event) {
         if let Event::Paste(text) = event {
@@ -173,6 +221,10 @@ impl AppState {
             return;
         }
         match key.code {
+            KeyCode::Char('r') => {
+                self.refresh_dashboard();
+                self.refresh_network();
+            }
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('q') | KeyCode::Esc => self.running = false,
             KeyCode::Char('1'..='7') => {
@@ -424,6 +476,10 @@ impl AppState {
                 };
             }
             AuthEvent::Success { login, storage } => {
+                self.network_online = None;
+                self.api_rate_limit = None;
+                self.network_probe_active = false;
+                self.network_generation = self.network_generation.wrapping_add(1);
                 self.auth_user = Some(login.clone());
                 self.config.current_account = Some(login.clone());
                 self.login_screen = false;
@@ -442,8 +498,18 @@ impl AppState {
                             &[("error", &error.to_string())],
                         ));
                 }
+                self.refresh_network();
             }
             AuthEvent::Failed(key) => {
+                if matches!(
+                    key,
+                    "login.network_error"
+                        | "login.device_code_network"
+                        | "login.device_token_network"
+                        | "login.user_api_network"
+                ) {
+                    self.network_online = Some(false);
+                }
                 self.login_stage = LoginStage::Options;
                 self.login_cancel = None;
                 self.pat_input.clear();
@@ -679,6 +745,9 @@ pub fn run(
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop_requested))?;
     let mut terminal = setup_terminal()?;
     let (auth_sender, mut auth_receiver) = mpsc::unbounded_channel();
+    let (dashboard_sender, mut dashboard_receiver) = mpsc::unbounded_channel();
+    let git_runner = GitRunner::new(&config.git_executable, false);
+    let network_online = None;
     let mut app = AppState {
         config,
         paths,
@@ -694,6 +763,14 @@ pub fn run(
         auth_service,
         auth_sender,
         auth_user: initial_user,
+        git_runner,
+        dashboard_sender,
+        repository: None,
+        dashboard_loading: false,
+        network_online,
+        api_rate_limit: None,
+        network_probe_active: false,
+        network_generation: 0,
         settings_selection: 0,
         settings_editing: false,
         edit_buffer: String::new(),
@@ -703,10 +780,41 @@ pub fn run(
         status_message: None,
     };
     app.languages = I18n::available(Some(&app.paths.config_dir.join("lang")));
+    app.refresh_dashboard();
+    app.refresh_network();
+    let mut next_dashboard_refresh =
+        Instant::now() + Duration::from_secs(app.config.refresh_interval_secs.max(1));
+    let mut next_network_probe = Instant::now() + Duration::from_secs(30);
     let loop_result = (|| -> Result<(), io::Error> {
         while app.running && !stop_requested.load(Ordering::Relaxed) {
             while let Ok(message) = auth_receiver.try_recv() {
                 app.handle_auth(message);
+            }
+            while let Ok(event) = dashboard_receiver.try_recv() {
+                match event {
+                    DashboardEvent::Snapshot(snapshot) => {
+                        app.repository = snapshot;
+                        app.dashboard_loading = false;
+                    }
+                    DashboardEvent::Network(generation, status)
+                        if generation == app.network_generation =>
+                    {
+                        app.network_online = Some(status.online);
+                        app.api_rate_limit = status.rate_limit;
+                        app.network_probe_active = false;
+                    }
+                    DashboardEvent::Network(_, _) => {}
+                }
+            }
+            let now = Instant::now();
+            if now >= next_dashboard_refresh {
+                app.refresh_dashboard();
+                next_dashboard_refresh =
+                    now + Duration::from_secs(app.config.refresh_interval_secs.max(1));
+            }
+            if now >= next_network_probe {
+                app.refresh_network();
+                next_network_probe = now + Duration::from_secs(30);
             }
             terminal.draw(|frame| view(frame, &app))?;
             if event::poll(Duration::from_millis(120))? {
@@ -943,14 +1051,32 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &AppState, base: Style, t
             Span::raw("  │  "),
             Span::raw(app.tr("header.network")),
             Span::raw(": "),
-            Span::styled(app.tr("header.offline"), base.fg(rgb(theme.warning))),
+            Span::styled(
+                app.tr(app.network_status_key()),
+                base.fg(rgb(if app.network_online == Some(true) {
+                    theme.success
+                } else {
+                    theme.warning
+                })),
+            ),
         ]),
         Line::from(vec![
             Span::raw(format!(" {}: ", app.tr("header.mode"))),
             Span::styled(app.tr(app.mode.title_key()), base.fg(rgb(theme.accent))),
             Span::raw("  │  "),
             Span::raw(app.tr("header.rate_limit")),
-            Span::raw(": —"),
+            Span::raw(": "),
+            Span::raw(if let Some(quota) = app.api_rate_limit {
+                app.i18n.translate_with(
+                    "header.quota_value",
+                    &[
+                        ("remaining", &quota.remaining.to_string()),
+                        ("limit", &quota.limit.to_string()),
+                    ],
+                )
+            } else {
+                app.tr("header.not_loaded")
+            }),
         ]),
     ];
     frame.render_widget(
@@ -993,16 +1119,42 @@ fn draw_sidebar(frame: &mut Frame<'_>, area: Rect, app: &AppState, base: Style, 
         app.tr("header.network"),
         base.add_modifier(Modifier::BOLD),
     )));
-    lines.push(Line::from(format!("  {}", app.tr("header.offline"))));
+    lines.push(Line::from(format!(
+        "  {}",
+        app.tr(app.network_status_key())
+    )));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         app.tr("dashboard.repositories"),
         base.add_modifier(Modifier::BOLD),
     )));
-    lines.push(Line::from(format!(
-        "  {}",
-        app.tr("status.no_repositories")
-    )));
+    if let Some(repository) = &app.repository {
+        let name = repository
+            .root
+            .file_name()
+            .unwrap_or(repository.root.as_os_str())
+            .to_string_lossy();
+        lines.push(Line::from(format!("  {}", safe_display(&name))));
+        lines.push(Line::from(format!(
+            "  {}: {}",
+            app.tr("dashboard.branch"),
+            safe_display(repository.status.branch.as_deref().unwrap_or("(detached)"))
+        )));
+        lines.push(Line::from(format!(
+            "  {}: {}",
+            app.tr("dashboard.working_tree"),
+            repository.status.entries.len()
+        )));
+    } else {
+        lines.push(Line::from(format!(
+            "  {}",
+            app.tr(if app.dashboard_loading {
+                "dashboard.loading_repository"
+            } else {
+                "dashboard.no_repository"
+            })
+        )));
+    }
     frame.render_widget(
         Paragraph::new(lines)
             .block(
@@ -1020,37 +1172,16 @@ fn draw_sidebar(frame: &mut Frame<'_>, area: Rect, app: &AppState, base: Style, 
 fn draw_main(frame: &mut Frame<'_>, area: Rect, app: &AppState, base: Style, theme: Theme) {
     let title = app.tr(app.mode.title_key());
     let lines = match app.mode {
-        Mode::Dashboard => vec![
+        Mode::Dashboard => dashboard_lines(app, base, theme),
+        Mode::Repos => repository_lines(app),
+        Mode::Branches => branch_lines(app, base, theme),
+        Mode::Changes => change_lines(app, area.width.saturating_sub(4) as usize),
+        Mode::Log => history_lines(app),
+        Mode::Tracking => vec![
             Line::from(""),
-            Line::from(Span::styled(
-                format!("  {}", app.tr("dashboard.welcome")),
-                base.fg(rgb(theme.accent)).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(format!("  {}", app.tr("dashboard.ready"))),
-            Line::from(""),
-            Line::from(Span::styled(
-                format!("  {}", app.tr("dashboard.activity")),
-                base.add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            graph_line(base, theme, app.config.ascii),
-            Line::from(if app.config.ascii {
-                "  .-+*#*+-..-+*#"
-            } else {
-                "  ▂▄▆▃▇▅▂▆▇▃▅▄▇▂▆"
-            }),
-            Line::from(""),
-            Line::from(format!("  {}", app.tr("dashboard.placeholder"))),
+            Line::from(app.tr("tracking.not_configured")),
         ],
         Mode::Settings => settings_lines(app, base, theme),
-        _ => vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                format!("  {}", app.tr("dashboard.welcome")),
-                base.fg(rgb(theme.accent)).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(format!("  {}", app.tr("dashboard.placeholder"))),
-        ],
     };
     frame.render_widget(
         Paragraph::new(lines)
@@ -1064,6 +1195,276 @@ fn draw_main(frame: &mut Frame<'_>, area: Rect, app: &AppState, base: Style, the
             .wrap(Wrap { trim: true }),
         area,
     );
+}
+
+fn dashboard_lines(app: &AppState, base: Style, theme: Theme) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("  {}", app.tr("dashboard.welcome")),
+            base.fg(rgb(theme.accent)).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(format!("  {}", app.tr("dashboard.ready"))),
+        Line::from(""),
+    ];
+    let Some(repository) = &app.repository else {
+        lines.push(Line::from(app.tr(if app.dashboard_loading {
+            "dashboard.loading_repository"
+        } else {
+            "dashboard.no_repository"
+        })));
+        return lines;
+    };
+    let repo_name = repository
+        .root
+        .file_name()
+        .unwrap_or(repository.root.as_os_str())
+        .to_string_lossy();
+    lines.push(Line::from(format!(
+        "  {}: {}",
+        app.tr("dashboard.repository"),
+        safe_display(&repo_name)
+    )));
+    lines.push(Line::from(format!(
+        "  {}: {}",
+        app.tr("dashboard.repo_path"),
+        safe_display(&repository.root.to_string_lossy())
+    )));
+    lines.push(Line::from(format!(
+        "  {}: {}",
+        app.tr("dashboard.branch"),
+        safe_display(repository.status.branch.as_deref().unwrap_or("(detached)"))
+    )));
+    if let Some(upstream) = &repository.status.upstream {
+        lines.push(Line::from(format!(
+            "  {}: {} · {} {} · {} {}",
+            app.tr("dashboard.upstream"),
+            safe_display(upstream),
+            repository.status.ahead,
+            app.tr("dashboard.ahead"),
+            repository.status.behind,
+            app.tr("dashboard.behind")
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("  {}", app.tr("dashboard.working_tree")),
+        base.add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(format!(
+        "  {} · {} · {} · {}",
+        app.i18n.translate_with(
+            "local_status.staged_count",
+            &[("count", &repository.status.staged_count().to_string())]
+        ),
+        app.i18n.translate_with(
+            "local_status.modified_count",
+            &[("count", &repository.status.unstaged_count().to_string())]
+        ),
+        app.i18n.translate_with(
+            "local_status.untracked_count",
+            &[("count", &repository.status.untracked_count().to_string())]
+        ),
+        app.i18n.translate_with(
+            "local_status.conflict_count",
+            &[("count", &repository.status.conflict_count().to_string())]
+        )
+    )));
+    if repository.status.entries.is_empty() {
+        lines.push(Line::from(format!("  {}", app.tr("dashboard.clean"))));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("  {}", app.tr("dashboard.local_activity")),
+        base.add_modifier(Modifier::BOLD),
+    )));
+    lines.push(activity_sparkline(
+        &repository.activity,
+        base,
+        theme,
+        app.config.ascii,
+    ));
+    if repository.activity.iter().all(|count| *count == 0) {
+        lines.push(Line::from(format!("  {}", app.tr("dashboard.no_activity"))));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("  {}", app.tr("dashboard.recent_commits")),
+        base.add_modifier(Modifier::BOLD),
+    )));
+    if repository.recent_commits.is_empty() {
+        lines.push(Line::from(format!("  {}", app.tr("dashboard.no_commits"))));
+    } else {
+        for commit in repository.recent_commits.iter().take(4) {
+            lines.push(Line::from(format!(
+                "  {} {} — {}",
+                &commit.hash[..commit.hash.len().min(7)],
+                safe_display(&commit.author),
+                safe_display(&commit.subject)
+            )));
+        }
+    }
+    lines
+}
+
+fn repository_lines(app: &AppState) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from("")];
+    if let Some(repository) = &app.repository {
+        let name = repository
+            .root
+            .file_name()
+            .unwrap_or(repository.root.as_os_str())
+            .to_string_lossy();
+        lines.push(Line::from(format!(
+            "  {}: {}",
+            app.tr("dashboard.repository"),
+            safe_display(&name)
+        )));
+        lines.push(Line::from(format!(
+            "  {}: {}",
+            app.tr("dashboard.repo_path"),
+            safe_display(&repository.root.to_string_lossy())
+        )));
+        lines.push(Line::from(format!(
+            "  {}: {}",
+            app.tr("dashboard.branch"),
+            safe_display(repository.status.branch.as_deref().unwrap_or("(detached)"))
+        )));
+        lines.push(Line::from(format!(
+            "  {}",
+            app.tr("dashboard.working_tree")
+        )));
+        for entry in &repository.status.entries {
+            lines.push(Line::from(format!(
+                "  {}{} {}",
+                entry.index_status,
+                entry.worktree_status,
+                safe_display(&entry.path)
+            )));
+        }
+    } else {
+        lines.push(Line::from(app.tr(if app.dashboard_loading {
+            "dashboard.loading_repository"
+        } else {
+            "dashboard.no_repository"
+        })));
+    }
+    lines
+}
+
+fn branch_lines(app: &AppState, base: Style, theme: Theme) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from("")];
+    let Some(repository) = &app.repository else {
+        lines.push(Line::from(app.tr("dashboard.no_repository")));
+        return lines;
+    };
+    lines.push(Line::from(Span::styled(
+        format!("  {}", app.tr("dashboard.local_branches")),
+        base.add_modifier(Modifier::BOLD),
+    )));
+    if repository.branches.is_empty() {
+        lines.push(Line::from(format!("  {}", app.tr("dashboard.no_branches"))));
+    }
+    for branch in &repository.branches {
+        let current = repository.status.branch.as_deref() == Some(branch.name.as_str());
+        let style = if current {
+            base.fg(rgb(theme.accent)).add_modifier(Modifier::BOLD)
+        } else {
+            base
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {} {}{}",
+                if current { "›" } else { " " },
+                safe_display(&branch.name),
+                if branch.upstream.is_empty() {
+                    String::new()
+                } else {
+                    format!(" → {}", safe_display(&branch.upstream))
+                }
+            ),
+            style,
+        )));
+    }
+    lines
+}
+
+fn change_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from("")];
+    let Some(repository) = &app.repository else {
+        lines.push(Line::from(app.tr("dashboard.no_repository")));
+        return lines;
+    };
+    lines.push(Line::from(format!(
+        "  {}",
+        app.tr("dashboard.change_status")
+    )));
+    if repository.status.entries.is_empty() {
+        lines.push(Line::from(format!("  {}", app.tr("dashboard.clean"))));
+    } else {
+        for entry in &repository.status.entries {
+            let text = format!(
+                "{}{} {}",
+                entry.index_status,
+                entry.worktree_status,
+                safe_display(&entry.path)
+            );
+            lines.push(Line::from(format!("  {}", truncate_display(&text, width))));
+        }
+    }
+    lines
+}
+
+fn history_lines(app: &AppState) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from("")];
+    let Some(repository) = &app.repository else {
+        lines.push(Line::from(app.tr("dashboard.no_repository")));
+        return lines;
+    };
+    lines.push(Line::from(format!(
+        "  {}",
+        app.tr("dashboard.recent_commits")
+    )));
+    if repository.recent_commits.is_empty() {
+        lines.push(Line::from(format!("  {}", app.tr("dashboard.no_commits"))));
+    } else {
+        for commit in &repository.recent_commits {
+            lines.push(Line::from(format!(
+                "  {} · {} · {}",
+                &commit.hash[..commit.hash.len().min(7)],
+                safe_display(&commit.author),
+                safe_display(&commit.subject)
+            )));
+        }
+    }
+    lines
+}
+
+fn activity_sparkline(activity: &[usize], base: Style, theme: Theme, ascii: bool) -> Line<'static> {
+    let maximum = activity.iter().copied().max().unwrap_or(0).max(1);
+    let levels: Vec<char> = if ascii {
+        "._-=+*#".chars().collect()
+    } else {
+        "▁▂▃▄▅▆▇█".chars().collect()
+    };
+    let graph: String = activity
+        .iter()
+        .map(|count| {
+            let index = count.saturating_mul(levels.len() - 1) / maximum;
+            levels[index]
+        })
+        .collect();
+    Line::from(Span::styled(
+        format!("  {graph}"),
+        base.fg(rgb(theme.success)),
+    ))
+}
+
+fn safe_display(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect()
 }
 
 fn settings_lines(app: &AppState, base: Style, theme: Theme) -> Vec<Line<'static>> {
@@ -1142,34 +1543,54 @@ fn settings_lines(app: &AppState, base: Style, theme: Theme) -> Vec<Line<'static
     lines
 }
 
-fn graph_line(base: Style, theme: Theme, ascii: bool) -> Line<'static> {
-    let graph = if ascii {
-        "  _.-=+*#*+=-._.-=+*#"
-    } else {
-        "  ⡀⣄⣆⡇⣇⣧⣇⣇⣧⣷⣧⣇⣆⣀⡇⣧⣷"
-    };
-    Line::from(Span::styled(graph.to_owned(), base.fg(rgb(theme.success))))
-}
-
 fn draw_details(frame: &mut Frame<'_>, area: Rect, app: &AppState, base: Style, theme: Theme) {
-    let rows = vec![
-        Line::from(Span::styled(
-            app.tr("dashboard.commits"),
+    let mut rows = vec![Line::from(Span::styled(
+        app.tr("dashboard.working_tree"),
+        base.add_modifier(Modifier::BOLD),
+    ))];
+    if let Some(repository) = &app.repository {
+        rows.push(Line::from(format!(
+            "{}: {}",
+            app.tr("dashboard.branch"),
+            safe_display(repository.status.branch.as_deref().unwrap_or("(detached)"))
+        )));
+        rows.push(Line::from(app.i18n.translate_with(
+            "local_status.staged_count",
+            &[("count", &repository.status.staged_count().to_string())],
+        )));
+        rows.push(Line::from(app.i18n.translate_with(
+            "local_status.modified_count",
+            &[("count", &repository.status.unstaged_count().to_string())],
+        )));
+        rows.push(Line::from(app.i18n.translate_with(
+            "local_status.untracked_count",
+            &[("count", &repository.status.untracked_count().to_string())],
+        )));
+        rows.push(Line::from(app.i18n.translate_with(
+            "local_status.conflict_count",
+            &[("count", &repository.status.conflict_count().to_string())],
+        )));
+        rows.push(Line::from(""));
+        rows.push(Line::from(Span::styled(
+            app.tr("dashboard.local_activity"),
             base.add_modifier(Modifier::BOLD),
-        )),
-        Line::from("—"),
-        Line::from(""),
-        Line::from(Span::styled(
-            app.tr("header.rate_limit"),
-            base.add_modifier(Modifier::BOLD),
-        )),
-        Line::from(app.tr("details.api")),
-        Line::from(""),
-        Line::from(Span::styled(
-            app.tr("git.ready"),
-            base.fg(rgb(theme.success)),
-        )),
-    ];
+        )));
+        rows.push(Line::from(
+            repository.activity.iter().sum::<usize>().to_string(),
+        ));
+    } else if app.dashboard_loading {
+        rows.push(Line::from(app.tr("dashboard.loading_repository")));
+    } else {
+        rows.push(Line::from(app.tr("dashboard.no_repository")));
+    }
+    rows.push(Line::from(""));
+    rows.push(Line::from(Span::styled(
+        app.tr("header.network"),
+        base.add_modifier(Modifier::BOLD),
+    )));
+    rows.push(Line::from(app.tr(app.network_status_key())));
+    rows.push(Line::from(""));
+    rows.push(Line::from(app.tr("details.api")));
     frame.render_widget(
         Paragraph::new(rows)
             .block(
@@ -1186,7 +1607,12 @@ fn draw_details(frame: &mut Frame<'_>, area: Rect, app: &AppState, base: Style, 
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState, base: Style, theme: Theme) {
     let keys: Vec<&str> = if area.width < 110 {
-        vec!["help.modes", "hints.help", "hints.quit"]
+        vec![
+            "help.modes",
+            "dashboard.refresh_hint",
+            "hints.help",
+            "hints.quit",
+        ]
     } else {
         vec![
             "hints.dashboard",
@@ -1196,6 +1622,7 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState, base: Style, t
             "hints.log",
             "hints.tracking",
             "hints.settings",
+            "dashboard.refresh_hint",
             "hints.help",
             "hints.quit",
         ]
@@ -1308,13 +1735,16 @@ fn truncate_display(text: &str, max_width: usize) -> String {
 mod tests {
     use super::{truncate_display, AppState, LoginStage, Mode};
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-    use guihub_core::{auth::AuthService, config::Config, i18n::I18n, paths::AppPaths};
+    use guihub_core::{
+        auth::AuthService, config::Config, git::GitRunner, i18n::I18n, paths::AppPaths,
+    };
     use tokio::sync::mpsc;
     use unicode_width::UnicodeWidthStr;
 
     fn test_state() -> AppState {
         let i18n = I18n::load("en", None);
         let (auth_sender, _auth_receiver) = mpsc::unbounded_channel();
+        let (dashboard_sender, _dashboard_receiver) = mpsc::unbounded_channel();
         AppState {
             config: Config::default(),
             paths: AppPaths::discover(),
@@ -1330,6 +1760,14 @@ mod tests {
             auth_service: AuthService::new(std::env::temp_dir()).unwrap(),
             auth_sender,
             auth_user: None,
+            git_runner: GitRunner::default(),
+            dashboard_sender,
+            repository: None,
+            dashboard_loading: false,
+            network_online: None,
+            api_rate_limit: None,
+            network_probe_active: false,
+            network_generation: 0,
             settings_selection: 0,
             settings_editing: false,
             edit_buffer: String::new(),
