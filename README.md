@@ -47,7 +47,7 @@ GuiHub reads XDG paths through `directories`: configuration at `~/.config/guihub
 | Settings: `Esc` | Return to the dashboard |
 | Login: `↑` / `↓`, `Enter` | Choose Device Flow, personal token, or local-only mode |
 | Personal token: type, `Enter` | Submit masked token; `Esc` cancels |
-| Device Flow: enter the displayed code in the browser; `Esc` cancels |
+| Device Flow: GitHub's authorization page opens automatically; enter the displayed code; `Esc` cancels |
 | `Ctrl+P` | Command palette (planned) |
 
 The `›` marker only identifies the currently selected item; it is not itself a key or navigation control.
@@ -69,7 +69,7 @@ export GUIHUB_CLIENT_ID=your_public_client_id
 cargo run -p guihub --
 ```
 
-The Device Flow asks for `repo` and `read:org`. GuiHub also accepts a personal access token in the masked login field. The token is validated with the GitHub `/user` endpoint before it is saved. The `delete_repo` scope is not requested during sign-in.
+The Device Flow asks for `repo` and `read:org`. GuiHub opens GitHub's device authorization page with `xdg-open`; the one-time code remains visible in the TUI, along with the URL as a fallback. GuiHub also accepts a personal access token in the masked login field. The token is validated with the GitHub `/user` endpoint before it is saved. The `delete_repo` scope is not requested during sign-in.
 
 ## Languages and contributions
 

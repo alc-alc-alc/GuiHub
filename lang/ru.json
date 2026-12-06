@@ -145,7 +145,7 @@
     "pat_hint": "Enter: проверить и войти · Esc: отмена",
     "waiting": "Ожидание подтверждения GitHub…",
     "cancel_hint": "Esc: отмена · q: выход",
-    "device_instructions": "Откройте URL в браузере и введите код:",
+    "device_instructions": "Введите этот код на странице авторизации GitHub:",
     "device_code": "Одноразовый код: {code}"
   }
 }

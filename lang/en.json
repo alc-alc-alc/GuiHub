@@ -145,7 +145,7 @@
     "pat_hint": "Enter: validate and sign in · Esc: cancel",
     "waiting": "Waiting for GitHub authorization…",
     "cancel_hint": "Esc: cancel · q: quit",
-    "device_instructions": "Open this URL in a browser and enter the code:",
+    "device_instructions": "Enter this code on the GitHub authorization page:",
     "device_code": "Your one-time code: {code}"
   }
 }
