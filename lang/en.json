@@ -42,7 +42,7 @@
     "repositories": "Repositories",
     "no_activity": "No commits in the last 14 days",
     "placeholder": "Repository activity and contribution graphs will appear here.",
-    "no_repository": "No Git repository in the current directory. Launch GuiHub from a repository to inspect it.",
+    "no_repository": "Local Git status is available when GuiHub runs inside a worktree.",
     "loading_repository": "Inspecting local repository…",
     "repository": "Repository",
     "branch": "Branch",
@@ -70,6 +70,18 @@
     "modified_count": "{count} modified",
     "untracked_count": "{count} untracked",
     "conflict_count": "{count} conflicts"
+  },
+  "repos": {
+    "list_title": "Your GitHub repositories ({count})",
+    "loading": "Loading your GitHub repositories…",
+    "sign_in": "Sign in to GitHub to view your repositories.",
+    "empty": "No repositories are visible to this GitHub account.",
+    "network_error": "Could not reach GitHub. Press r to retry.",
+    "auth_error": "GitHub rejected the saved credential. Sign in again.",
+    "load_error": "GitHub could not return the repository list. Press r to retry.",
+    "private": "private",
+    "public": "public",
+    "scroll_hint": "↑/↓ list"
   },
   "tracking": {
     "not_configured": "GitHub repository tracking is not connected yet; local repository status and activity are shown in the other tabs."
