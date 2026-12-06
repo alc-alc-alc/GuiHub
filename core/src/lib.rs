@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod auth;
 pub mod config;
 pub mod git;
 pub mod i18n;
